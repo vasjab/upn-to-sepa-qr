@@ -402,6 +402,14 @@ var qrcode = function() {
       case 'Kanji' :
         newData = qrKanji(data);
         break;
+      /* [UPN-QR PATCH 3/3] addData(eciValue, 'ECI') emits a bare ECI segment.
+         createData() writes mode(4 bits) + getLength() over getLengthInBits()
+         bits + write(), which for ECI is exactly 0111 followed by the 8-bit
+         designator — so no change to createData() itself is needed. Add it
+         before the byte segment it applies to. */
+      case 'ECI' :
+        newData = qrEci(data);
+        break;
       default :
         throw 'mode:' + mode;
       }
@@ -825,7 +833,11 @@ var qrcode = function() {
     MODE_NUMBER :    1 << 0,
     MODE_ALPHA_NUM : 1 << 1,
     MODE_8BIT_BYTE : 1 << 2,
-    MODE_KANJI :     1 << 3
+    MODE_KANJI :     1 << 3,
+    /* [UPN-QR PATCH 1/3] ECI mode indicator (0111). Upstream 1.4.4 has no ECI
+       support; the Slovenian UPN QR standard (ZBS, §5.1) requires ECI 000004 to
+       declare the ISO-8859-2 character set. See README "Local patch". */
+    MODE_ECI :       7
   };
 
   //---------------------------------------------------------------------
@@ -972,6 +984,14 @@ var qrcode = function() {
     };
 
     _this.getLengthInBits = function(mode, type) {
+
+      /* [UPN-QR PATCH 2/3] An ECI segment carries no character count: the 4-bit
+         mode indicator is followed by the ECI designator, which is 8 bits for
+         assignment values 0..127 (ISO/IEC 18004 §6.4.2). Same in every version,
+         so this returns before the per-version tables below. */
+      if (mode === QRMode.MODE_ECI) {
+        return 8;
+      }
 
       if (1 <= type && type < 10) {
 
@@ -1723,6 +1743,35 @@ var qrcode = function() {
   //---------------------------------------------------------------------
   // qr8BitByte
   //---------------------------------------------------------------------
+
+  /* [UPN-QR PATCH 3/3, cont.] ECI segment: mode indicator + designator only,
+     no payload of its own. Values above 127 would need a 2- or 3-byte
+     designator; the only value this app uses is 4 (ISO-8859-2), so anything
+     out of the 8-bit range is rejected rather than silently mis-encoded. */
+  var qrEci = function(value) {
+
+    var _value = Number(value);
+
+    if (!isFinite(_value) || _value < 0 || _value > 127 || _value % 1 !== 0) {
+      throw 'eci:' + value;
+    }
+
+    var _this = {};
+
+    _this.getMode = function() {
+      return QRMode.MODE_ECI;
+    };
+
+    _this.getLength = function(buffer) {
+      return _value;
+    };
+
+    _this.write = function(buffer) {
+      // The designator was already written as the "length" field.
+    };
+
+    return _this;
+  };
 
   var qr8BitByte = function(data) {
 

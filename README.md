@@ -6,9 +6,12 @@ A tiny, mobile-first web app that scans a **Slovenian UPN payment QR code** (the
 
 Why it's needed: a Slovenian UPN QR is its **own** format. Foreign fintech apps cannot read it. This app converts UPN → EPC so you can pay a Slovenian bill from a non-Slovenian account.
 
+It also goes the other way: give it a bank's **pain.001 XML** payment order and it emits a QR per payment, in **either** format — EPC for foreign apps, or **UPN QR** for Slovenian ones.
+
 - **100% client-side.** Your payment data never leaves the device — no server, no tracking, no build step.
 - Five ways to input: **scan with camera**, **capture screen**, **upload an image**, **paste a screenshot** (⌘V / Ctrl V), or **upload a bank XML file** — plus a raw-text fallback.
 - **Batch mode:** feed it a SEPA payment order (ISO 20022 **pain.001** XML, the file e-banking and accounting packages export) and get **one QR per payment**, with a list to step through. See [Bank XML files](#bank-xml-files-pain001).
+- **Two output formats, one toggle:** **SEPA · EPC** for foreign apps, or **UPN · Slovenija** to pay the very same order from **NLB Klik**, **mBills**, **SKB** or any Slovenian bank app. See [UPN QR output](#upn-qr-output-for-slovenian-banks).
 - Handles Slovenian characters (č/š/ž) correctly (UPN QR is ISO-8859-2; XML files are decoded per their own declared encoding).
 - Editable fields — fix the amount on open-amount bills, tweak the reference — the QR updates live.
 - IBAN checksum + basic validation, with plain-language warnings.
@@ -55,6 +58,34 @@ Slovenian e-banking portals and accounting packages (Minimax, Vasco, eDavki…) 
 
 Nothing is uploaded: the file is read with `FileReader` and parsed in-page. The XML reader is a small, dependency-free parser that refuses `DOCTYPE` outright, so no entity expansion is possible.
 
+## UPN QR output (for Slovenian banks)
+
+The **UPN · Slovenija** toggle under the QR re-renders the same payment as a **UPN QR** — the format printed on every Slovenian *položnica* and the only payment code domestic bank apps scan. Same payment, the format they read.
+
+This is useful in both directions:
+
+- **From an XML batch** — pay a whole pain.001 order from NLB Klik / mBills / SKB by scanning, instead of retyping each line.
+- **From a scanned bill** — an open-amount UPN bill becomes a UPN QR *with* the amount you typed in, so the bank app pre-fills it.
+
+**Reference and purpose are separate fields.** The Slovenian form has a distinct *sklic* (reference, e.g. `SI19 11414928-62006`) and *namen* (purpose, e.g. `Plačilo DDV za: 6.2026`), so the app keeps them in two inputs. The UPN QR carries them in their own fields (16 and 13). The EPC QR has only one unstructured remittance line, so — and only there — the two get joined. An empty sklic is emitted as `SI99`, the "no reference" model.
+
+Built to the [ZBS technical standard v1.1](https://www.zbs-giz.si/wp-content/uploads/2021/10/EN_Tehnicni_standard_UPN_QR.pdf) §5:
+
+| Requirement | How it's met |
+|---|---|
+| 20 LF-terminated fields | `upn.js` builds the record; blank fields carry only the LF |
+| Field 20 control sum | `strlen(N1+'\n') + … + strlen(N19+'\n')`, 3 digits, zero-padded |
+| Field lengths (33 name/address, 42 purpose, 26 reference…) | enforced, and any shortening is **reported in the UI**, not silent |
+| Amount | cents, zero-padded to 11 digits; `00000000000` when open |
+| Dates | `DD.MM.YYYY`; an unparseable date yields blank rather than a wrong date |
+| ISO 8859-2 charset | own encoder; characters outside Latin-2 fold to their base letter |
+| ECI 000004 | emitted as a real ECI segment (see [Local patch](#local-patch-eci-support)) |
+| QR version 15 (77×77), Byte mode, ECC M | forced regardless of payload size, as the standard requires |
+
+> Note the payer's **IBAN is intentionally left blank** — that's the account the money leaves from, and every bank app has you choose it. Prefilling an account you may not hold in that app is the one way this could fail. The payer's *name and address* are filled from the XML debtor.
+
+> UPN, like EPC, is euro-only. A non-EUR payment still renders, with the amount left out and flagged.
+
 ## Run locally
 
 Camera access needs a secure context (`https://` or `http://localhost`), so serve it — don't open `index.html` via `file://`:
@@ -88,10 +119,19 @@ camera / photo / paste              bank XML file (drop or pick)
         │                                    │
         └────────────────┬───────────────────┘
                          ▼
-   build EPC payload (BCD / 002 / UTF-8 / SCT / … / EUR amount / remittance)
-        │  ≤ 331 bytes, ECC level M
-        ▼
-   render EPC QR (qrcode-generator) → your bank app scans it
+              one payment record
+           (sklic and namen kept apart)
+                         │
+          ┌──────────────┴───────────────┐
+          ▼                              ▼
+  EPC payload (convert.js)      UPN QR record (upn.js)
+  BCD/002/UTF-8/SCT/…           20 LF fields + control sum
+  sklic+namen merged into       sklic → field 16, namen → field 13
+  one remittance line           ISO-8859-2, ≤ 411 chars
+  ≤ 331 bytes, ECC M            V15 (77x77) forced, ECC M, ECI 000004
+          │                              │
+          ▼                              ▼
+   N26 / Wise / bunq …          NLB Klik / mBills / SKB …
 ```
 
 `xml.js` deliberately emits records shaped like a parsed UPN QR (`recipientName`, `recipientIban`, `amountCents`, `purposeCode`, …), so the EPC builder, the validation and the whole result view are shared between both input paths rather than duplicated.
@@ -105,6 +145,7 @@ camera / photo / paste              bank XML file (drop or pick)
 | `app.js` | Camera / screen / photo / paste / XML input, payment list, live QR rendering, UI |
 | `convert.js` | Pure UPN→EPC logic (no DOM) — the tested core |
 | `xml.js` | Pure pain.001 (SEPA XML) reader (no DOM) — its own minimal XML parser |
+| `upn.js` | Pure UPN QR builder (no DOM) — ZBS record format + ISO-8859-2 encoder |
 | `sw.js` | Service worker — offline capability (network-first shell) |
 | `test.js` | Node unit + round-trip tests: `node test.js` |
 | `vendor/jsQR.js` | QR **decoding** (vendored) |
@@ -117,10 +158,26 @@ camera / photo / paste              bank XML file (drop or pick)
 
 Both QR libraries are checked into `vendor/` (no runtime CDN, no npm install needed) and pinned to long-stable, years-old releases:
 
-| Library | Version | Published | License |
-|---|---|---|---|
-| [jsQR](https://github.com/cozmo/jsQR) | 1.4.0 | 2021-04-24 | Apache-2.0 |
-| [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) | 1.4.4 | 2019-09-18 | MIT |
+| Library | Version | Published | License | Modified |
+|---|---|---|---|---|
+| [jsQR](https://github.com/cozmo/jsQR) | 1.4.0 | 2021-04-24 | Apache-2.0 | no — upstream, byte-identical |
+| [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) | 1.4.4 | 2019-09-18 | MIT | **yes** — see below |
+
+#### Local patch: ECI support
+
+`qrcode-generator` 1.4.4 has no ECI support, and the UPN QR standard requires an ECI 000004 segment to declare ISO-8859-2. Rather than hand-roll a QR encoder, `vendor/qrcode-generator.js` carries a **three-hunk patch**, each marked with a `[UPN-QR PATCH n/3]` comment so it's greppable and re-appliable on upgrade:
+
+1. `QRMode.MODE_ECI = 7` — the ECI mode indicator.
+2. `getLengthInBits()` returns `8` for that mode — an ECI segment carries no character count, just an 8-bit designator for assignment values 0–127 (ISO/IEC 18004 §6.4.2).
+3. A `qrEci()` segment object plus an `'ECI'` case in `addData()`.
+
+`createData()` itself is untouched: it already writes *mode (4 bits) → getLength() over getLengthInBits() bits → write()*, which for ECI is exactly `0111` followed by the designator.
+
+The patch is covered by tests that encode a UPN QR, decode it back with jsQR, and assert the ECI assignment is 4 and the payload round-trips **byte-for-byte** — plus a test that the EPC path (no ECI) still round-trips unchanged.
+
+```bash
+grep -n "UPN-QR PATCH" vendor/qrcode-generator.js   # see every change
+```
 
 To refresh `og.png` after editing `og-template.html`:
 
@@ -139,9 +196,12 @@ To refresh `og.png` after editing `og-template.html`:
 ## Tests
 
 ```bash
-node test.js      # 110 assertions: UPN parsing, amounts, references, EPC mapping, byte cap,
-                  # ISO-8859-2, and pain.001 XML parsing (namespaces, CDATA, entities,
-                  # exact cent arithmetic, non-EUR handling, malformed-input rejection)
+node test.js      # 167 assertions across three pure modules:
+                  #  convert.js — UPN parsing, amounts, references, EPC mapping, byte cap
+                  #  xml.js     — pain.001 (namespaces, CDATA, entities, exact cent
+                  #               arithmetic, non-EUR handling, malformed-input rejection)
+                  #  upn.js     — ZBS record layout, control sum, field limits, Latin-2
+                  #               table verified against TextDecoder, QR round-trip w/ ECI
 ```
 
 The browser pipeline is also round-trip verified: a UPN QR is encoded, decoded with jsQR, converted, re-rendered as an EPC QR, and decoded again — confirming the output is scannable and carries the correct data.

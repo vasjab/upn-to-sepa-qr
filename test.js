@@ -211,7 +211,9 @@ eq(x0.endToEndId, 'SI005126080', 'end-to-end id');
 eq(x0.executionDate, '2026-07-31', 'execution date from the parent PmtInf');
 eq(x0.payerName, 'Alpine Nation d.o.o.', 'debtor name from the parent PmtInf');
 eq(x0.recipientReference, 'SI1911414928-62006', 'structured SI reference');
-eq(x0.remittance, 'SI19 11414928-62006 Plačilo DDV za: 6.2026', 'remittance = formatted ref + AddtlRmtInf');
+eq(x0.purposeText, 'Plačilo DDV za: 6.2026', 'AddtlRmtInf kept separate from the reference');
+eq(A.buildRemittance(x0), 'SI19 11414928-62006 Plačilo DDV za: 6.2026',
+   'EPC flattens ref + purpose into one remittance line');
 eq(x0.errors, [], 'EUR payment has no errors');
 
 const x1 = doc.payments[1];
@@ -219,12 +221,13 @@ eq(x1.recipientName, 'FURS', 'second creditor name');
 eq(x1.amountCents, 2856030, 'amount 28560.30 -> cents');
 eq(x1.endToEndId, '', 'NOTPROVIDED end-to-end id dropped');
 eq(x1.recipientReference, '', 'free-text Ustrd is not treated as a reference');
-eq(x1.remittance, 'SI/SI11414928/Q2.2026', 'Ustrd carried verbatim into the remittance');
+eq(x1.purposeText, 'SI/SI11414928/Q2.2026', 'Ustrd becomes the purpose, verbatim');
+eq(A.buildRemittance(x1), 'SI/SI11414928/Q2.2026', 'Ustrd carried into the EPC remittance');
 
 // The whole point: each payment produces a scannable EPC payload.
 const epcX0 = A.buildEpcPayload({
   name: x0.recipientName, iban: x0.recipientIban, bic: '',
-  amountCents: x0.amountCents, purposeCode: x0.purposeCode, remittance: x0.remittance
+  amountCents: x0.amountCents, purposeCode: x0.purposeCode, remittance: A.buildRemittance(x0)
 }).split('\n');
 eq(epcX0[5], 'PREHODNI DAVČNI PODRAČUN', 'XML payment -> EPC beneficiary name');
 eq(epcX0[6], 'SI56011008881000030', 'XML payment -> EPC IBAN');
@@ -277,7 +280,7 @@ eq(pd.payments[0].recipientIban, 'SI56263300012039086', 'prefixed IBAN');
 eq(pd.payments[0].recipientBic, 'BSLJSI2X', 'pain.001.001.09 BICFI read as the BIC');
 eq(pd.payments[0].executionDate, '2026-08-01', 'pain.001.001.09 ReqdExctnDt/Dt');
 eq(pd.payments[0].purposeCode, '', 'self-closing <Purp/> yields no purpose code');
-eq(pd.payments[0].remittance, 'Racun 5 hvala', 'repeated Ustrd lines joined');
+eq(pd.payments[0].purposeText, 'Racun 5 hvala', 'repeated Ustrd lines joined');
 
 // --- header count mismatch is surfaced, not silently accepted ---
 const miscount = X.parseSepaXml(sampleXml.replace('<NbOfTxs>2</NbOfTxs>', '<NbOfTxs>3</NbOfTxs>'));
@@ -310,6 +313,158 @@ eq(X.parseXml('<a><b n="x>y">t</b></a>').children[0].attrs.n, 'x>y', 'raw > insi
 // --- routing helper ---
 ok(X.looksLikeXml('  <?xml version="1.0"?><Document/>'), 'XML text detected');
 ok(!X.looksLikeXml('UPNQR\n\n'), 'UPN QR text is not XML');
+
+// =====================================================================
+// upn.js — building a Slovenian UPN QR (ZBS technical standard v1.1 §5)
+// =====================================================================
+const U = require('./upn.js');
+
+// The Latin-2 table is hand-embedded (TextEncoder can't produce ISO-8859-2),
+// so verify every one of its 96 code points against the platform decoder.
+const latin2Ref = new TextDecoder('iso-8859-2')
+  .decode(Uint8Array.from({ length: 96 }, (_, i) => 0xA0 + i));
+eq(U.LATIN2_HIGH, latin2Ref, 'embedded ISO-8859-2 table matches TextDecoder exactly');
+eq(U.LATIN2_HIGH.length, 96, 'ISO-8859-2 table covers 0xA0..0xFF');
+
+// --- encoding ---
+eq(U.toLatin2Bytes('AB'), [65, 66], 'ASCII passes through');
+eq(U.toLatin2Bytes('ČŠŽčšž'), [0xC8, 0xA9, 0xAE, 0xE8, 0xB9, 0xBE], 'Slovenian letters -> Latin-2 bytes');
+eq(U.toLatin2Bytes('a\nb'), [97, 0x0A, 98], 'LF survives: it separates the record fields');
+eq(U.toLatin2Text('Ō'), 'O', 'char outside Latin-2 folds to its base letter');
+eq(U.toLatin2Text('日'), '?', 'char with no Latin-2 fallback becomes ?');
+eq(U.toLatin2Text('a\tb'), 'a b', 'stray control chars inside a value become spaces');
+
+// --- amount, date, reference formatting (§5.2 rows 9, 10/14, 16) ---
+eq(U.formatAmount(420816), '00000420816', 'amount is cents, zero-padded to 11');
+eq(U.formatAmount(0), '00000000000', 'zero amount is all zeros, not blank');
+eq(U.formatAmount(null), '00000000000', 'missing amount is all zeros');
+eq(U.formatAmount(99999999999), '99999999999', 'max amount');
+eq(U.formatDate('2026-07-31'), '31.07.2026', 'ISO date -> DD.MM.YYYY');
+eq(U.formatDate('5.7.2026'), '05.07.2026', 'Slovenian date is zero-padded');
+eq(U.formatDate(''), '', 'no date -> blank');
+eq(U.formatDate('whenever'), '', 'unparseable date -> blank, never a wrong date');
+eq(U.normReference('SI19 11414928-62006'), 'SI1911414928-62006', 'sklic loses its spaces');
+eq(U.normReference(''), 'SI99', 'no reference -> SI99 (the "no model" marker)');
+
+// --- record structure ---
+const rec = U.buildUpnPayload({
+  payerName: 'Janez Novak', payerStreet: 'Dunajska 1', payerCity: '1000 Ljubljana',
+  amountCents: 8105, purposeCode: 'COST', purposeText: 'Payment of obligations 10/2016',
+  recipientIban: 'SI56 0510 0801 0486 080', recipientReference: 'SI05 98765432100',
+  recipientName: 'Novo podjetje d.o.o.', recipientStreet: 'Lepa cesta 15',
+  recipientCity: '3698 Loški Potok'
+});
+eq(rec.fields.length, 20, 'record has 20 fields');
+eq(rec.fields[0], 'UPNQR', 'field 1 is the UPNQR tag');
+eq(rec.fields[8], '00000008105', 'field 9 amount');
+eq(rec.fields[11], 'COST', 'field 12 purpose code');
+eq(rec.fields[14], 'SI56051008010486080', 'field 15 recipient IBAN, spaces stripped');
+eq(rec.fields[15], 'SI0598765432100', 'field 16 recipient reference');
+eq(rec.fields[16], 'Novo podjetje d.o.o.', 'field 17 recipient name');
+ok(rec.text.endsWith('\n'), 'record ends with the final LF');
+eq(rec.text.split('\n').length - 1, 20, 'every one of the 20 fields is LF-terminated');
+
+// Control sum: §5.2 field 20 = strlen(N1+'\n') + ... + strlen(N19+'\n').
+const manualSum = rec.fields.slice(0, 19).reduce((a, f) => a + f.length + 1, 0);
+eq(rec.controlSum, String(manualSum).padStart(3, '0'), 'control sum matches the spec formula');
+eq(rec.controlSum.length, 3, 'control sum is 3 digits');
+// An "empty" order is never really empty: UPNQR (5) + the 11-digit zero amount
+// + the SI99 no-reference marker (4) + 19 LFs = 39.
+eq(U.buildUpnPayload({}).controlSum, '039', 'empty order still has a well-formed control sum');
+
+// --- field length limits (§5.2) are enforced and reported, not silent ---
+const longRec = U.buildUpnPayload({
+  recipientName: 'N'.repeat(80), purposeText: 'P'.repeat(80),
+  recipientIban: 'SI56263300012039086'
+});
+eq(longRec.fields[16].length, 33, 'recipient name clipped to 33');
+eq(longRec.fields[12].length, 42, 'purpose of payment clipped to 42');
+ok(longRec.clipped.indexOf('recipient name') !== -1, 'clipping is reported to the caller');
+ok(longRec.clipped.indexOf('purpose of payment') !== -1, 'purpose clipping reported');
+eq(U.buildUpnPayload({ recipientName: 'Short' }).clipped, [], 'nothing clipped -> empty list');
+
+// A record with every field maxed still fits the 411-character ceiling.
+const maxRec = U.buildUpnPayload({
+  payerIban: 'SI56' + '1'.repeat(15), payerReference: 'SI00' + '9'.repeat(22),
+  payerName: 'A'.repeat(60), payerStreet: 'B'.repeat(60), payerCity: 'C'.repeat(60),
+  amountCents: 99999999999, paymentDate: '2026-07-31', urgent: true,
+  purposeCode: 'VATX', purposeText: 'D'.repeat(80), dueDate: '2026-12-31',
+  recipientIban: 'DE89' + '3'.repeat(18), recipientReference: 'SI99' + '8'.repeat(22),
+  recipientName: 'E'.repeat(60), recipientStreet: 'F'.repeat(60), recipientCity: 'G'.repeat(60)
+});
+ok(maxRec.length <= U.MAX_RECORD_CHARS,
+   'fully populated record within the 411-char ceiling (' + maxRec.length + ')');
+
+// --- an XML payment maps straight onto a UPN QR ---
+const upnFromXml = U.fromPayment(doc.payments[0]);
+eq(upnFromXml.fields[14], 'SI56011008881000030', 'XML payment -> UPN recipient IBAN');
+eq(upnFromXml.fields[15], 'SI1911414928-62006', 'XML payment -> UPN sklic (its own field)');
+eq(upnFromXml.fields[12], 'Plačilo DDV za: 6.2026', 'XML payment -> UPN namen (its own field)');
+eq(upnFromXml.fields[8], '00000420816', 'XML payment -> UPN amount in cents');
+eq(upnFromXml.fields[13], '31.07.2026', 'XML ReqdExctnDt -> UPN payment deadline');
+eq(upnFromXml.fields[11], 'VATX', 'XML purpose code carried over');
+eq(upnFromXml.fields[1], '', 'payer IBAN left blank: the bank app picks the account');
+
+// A scanned UPN QR survives a round trip back out to a UPN QR.
+const reUpn = U.fromPayment(p);
+eq(reUpn.fields[14], 'SI56263300012039086', 'scanned UPN -> UPN recipient IBAN');
+eq(reUpn.fields[15], 'SI121234567890', 'scanned UPN -> sklic preserved');
+eq(reUpn.fields[16], 'ELEKTRO LJUBLJANA D.D.', 'scanned UPN -> recipient name preserved');
+eq(reUpn.fields[8], '00000012345', 'scanned UPN -> amount preserved');
+
+// --- end-to-end: encode as a real QR and decode it back ---
+// Proves the ECI patch to vendor/qrcode-generator.js emits a conformant symbol.
+const qrcode = require('./vendor/qrcode-generator.js');
+const jsQR = require('./vendor/jsQR.js');
+
+function renderToPixels(qr, scale = 4, quiet = 4) {
+  const n = qr.getModuleCount(), size = (n + quiet * 2) * scale;
+  const d = new Uint8ClampedArray(size * size * 4).fill(255);
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+    if (!qr.isDark(r, c)) continue;
+    for (let y = 0; y < scale; y++) for (let x = 0; x < scale; x++) {
+      const i = (((r + quiet) * scale + y) * size + ((c + quiet) * scale + x)) * 4;
+      d[i] = d[i + 1] = d[i + 2] = 0;
+    }
+  }
+  return { data: d, size };
+}
+
+const upnText = U.fromPayment({
+  amountCents: 420816, purposeCode: 'VATX', purposeText: 'Plačilo DDV za: 6.2026',
+  executionDate: '2026-07-31', recipientIban: 'SI56011008881000030',
+  recipientReference: 'SI19 11414928-62006', recipientName: 'PREHODNI DAVČNI PODRAČUN'
+}).text;
+
+const upnBytes = U.toLatin2Bytes(upnText);
+qrcode.stringToBytes = function () { return upnBytes; };
+const upnQr = qrcode(U.QR_VERSION, U.QR_ECC);
+upnQr.addData(U.ECI_ISO_8859_2, 'ECI');
+upnQr.addData(upnText, 'Byte');
+upnQr.make();
+
+eq(upnQr.getModuleCount(), 77, 'UPN QR is version 15 (77x77) as the standard requires');
+
+const px = renderToPixels(upnQr);
+const scan = jsQR(px.data, px.size, px.size, { inversionAttempts: 'dontInvert' });
+ok(scan, 'rendered UPN QR is decodable');
+const eciChunk = scan.chunks.find(c => c.type === 'eci');
+ok(eciChunk, 'decoded symbol carries an ECI segment');
+eq(eciChunk.assignmentNumber, 4, 'ECI assignment is 000004 (ISO-8859-2)');
+const byteChunk = scan.chunks.find(c => c.type === 'byte');
+eq(byteChunk.bytes.length, upnBytes.length, 'decoded byte count matches what was encoded');
+ok(upnBytes.every((b, i) => b === byteChunk.bytes[i]), 'UPN QR round-trips byte-for-byte');
+eq(new TextDecoder('iso-8859-2').decode(Uint8Array.from(byteChunk.bytes)), upnText,
+   'decoded payload is identical, Slovenian characters included');
+
+// The EPC path must keep working unchanged after the vendor patch.
+qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
+const epcQr = qrcode(0, 'M');
+epcQr.addData(A.upnToEpc(p), 'Byte');
+epcQr.make();
+const epcPx = renderToPixels(epcQr);
+const epcScan = jsQR(epcPx.data, epcPx.size, epcPx.size, { inversionAttempts: 'dontInvert' });
+eq(epcScan && epcScan.data, A.upnToEpc(p), 'EPC QR (no ECI) still round-trips after the patch');
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

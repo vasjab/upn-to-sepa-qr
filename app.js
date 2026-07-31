@@ -5,6 +5,7 @@
   'use strict';
   var A = window.UPN2EPC;
   var X = window.SEPAXML;
+  var U = window.UPNQR;
 
   var el = function (id) { return document.getElementById(id); };
   var inputCard = el('input-card');
@@ -19,7 +20,11 @@
   var screenStatus = el('screen-status');
   var screenStatusText = el('screen-status-text');
 
-  var fName = el('f-name'), fIban = el('f-iban'), fAmount = el('f-amount'), fRef = el('f-ref');
+  var fName = el('f-name'), fIban = el('f-iban'), fAmount = el('f-amount');
+  // Kept apart because the Slovenian UPN form has separate sklic (reference)
+  // and namen (purpose) fields; only the EPC QR flattens the two into one
+  // unstructured remittance line.
+  var fRef = el('f-ref'), fPurpose = el('f-purpose');
 
   // Offscreen canvas reused for decoding camera frames / uploaded images.
   var scanCanvas = document.createElement('canvas');
@@ -36,6 +41,8 @@
   var currentIndex = -1;     // index into `payments` while viewing one of them
   var xmlDoc = null;         // parsed XML document behind `payments` (header, warnings)
   var xmlFileName = '';      // name of the loaded XML file, for the list header
+  var qrFormat = 'epc';      // 'epc' (foreign SEPA apps) | 'upn' (Slovenian apps)
+  var lastUpn = null;        // last built UPN record, for the clipped-field notice
 
   // ---- QR text decoding (encoding-aware) ----------------------------------
   // The ZBS UPN QR standard mandates ISO-8859-2 (Latin-2), so we re-decode jsQR's
@@ -88,9 +95,10 @@
     fName.value = upn.recipientName || '';
     fIban.value = A.normalizeIban(upn.recipientIban) || '';
     fAmount.value = centsToEuros(upn.amountCents);
-    // XML payments carry a precomputed remittance (and keep the user's edits to
-    // it); a scanned UPN derives one from its reference + purpose text.
-    fRef.value = upn.remittance != null ? upn.remittance : A.buildRemittance(upn);
+    // Reference and purpose stay separate: a scanned UPN QR and an XML payment
+    // both carry them as distinct fields, and the UPN QR needs them that way.
+    fRef.value = A.formatSiReference(upn.recipientReference) || '';
+    fPurpose.value = (upn.purposeText || '').trim();
 
     clearInputError();
     inputCard.classList.add('hidden');
@@ -110,7 +118,8 @@
     try { if (navigator.vibrate) navigator.vibrate(28); } catch (e) { /* no-op */ }
   }
 
-  // Rebuild the EPC payload + QR from the (possibly edited) form fields.
+  // Rebuild the payload + QR in the selected format from the (possibly edited)
+  // form fields.
   function regenerate() {
     var cents = eurosToCents(fAmount.value);
     // Keep edits on an XML payment so stepping through the list and back
@@ -120,17 +129,46 @@
       p.recipientName = fName.value;
       p.recipientIban = fIban.value;
       p.amountCents = cents;
-      p.remittance = fRef.value;
+      p.recipientReference = fRef.value;
+      p.purposeText = fPurpose.value;
     }
-    var payload = A.buildEpcPayload({
-      name: fName.value,
-      iban: fIban.value,
-      bic: '',
-      amountCents: cents,
-      purposeCode: purposeCode,
-      remittance: fRef.value
-    });
-    renderQr(qrCanvas, payload);
+
+    var payload;
+    lastUpn = null;
+    if (qrFormat === 'upn') {
+      // UPN QR keeps sklic and namen in their own fields — no flattening.
+      lastUpn = U.fromPayment({
+        payerName: parsed && parsed.payerName,
+        payerStreet: parsed && parsed.payerStreet,
+        payerCity: parsed && parsed.payerCity,
+        amountCents: cents,
+        purposeCode: purposeCode,
+        purposeText: fPurpose.value,
+        dueDate: (parsed && (parsed.dueDate || parsed.executionDate)) || '',
+        recipientIban: fIban.value,
+        recipientReference: fRef.value,
+        recipientName: fName.value,
+        recipientStreet: parsed && parsed.recipientStreet,
+        recipientCity: parsed && parsed.recipientCity
+      });
+      payload = lastUpn.text;
+      renderUpnQr(qrCanvas, payload);
+    } else {
+      payload = A.buildEpcPayload({
+        name: fName.value,
+        iban: fIban.value,
+        bic: '',
+        amountCents: cents,
+        purposeCode: purposeCode,
+        // EPC has one unstructured remittance line, so the two fields merge here.
+        remittance: A.buildRemittance({
+          recipientReference: fRef.value,
+          purposeText: fPurpose.value
+        })
+      });
+      renderQr(qrCanvas, payload);
+    }
+
     epcRaw.textContent = payload;
     renderMessages({
       recipientIban: A.normalizeIban(fIban.value),
@@ -139,12 +177,38 @@
     });
   }
 
+  // Switch output format and re-render. Also updates the "which app" caption,
+  // since the whole point of the toggle is that different apps read different
+  // codes.
+  function setFormat(fmt) {
+    qrFormat = fmt === 'upn' ? 'upn' : 'epc';
+    var isUpn = qrFormat === 'upn';
+    el('btn-fmt-upn').classList.toggle('is-on', isUpn);
+    el('btn-fmt-epc').classList.toggle('is-on', !isUpn);
+    el('btn-fmt-upn').setAttribute('aria-selected', String(isUpn));
+    el('btn-fmt-epc').setAttribute('aria-selected', String(!isUpn));
+    el('qr-cta').innerHTML = isUpn
+      ? 'Open <span class="apps">NLB Klik, mBills, SKB…</span><br>and scan this like any UPN bill.'
+      : 'Open <span class="apps">N26 → Send → Scan QR</span><br>and point it at this code.';
+    el('raw-summary').textContent = isUpn
+      ? 'show generated UPN QR data'
+      : 'show generated SEPA (EPC) data';
+    regenerate();
+  }
+
   function renderMessages(view) {
     var v = A.validate(view);
     // Issues the XML reader found (foreign currency, unreadable amount…) sit on
     // the payment itself and can't be re-derived from the form fields.
     var errors = (parsed && parsed.errors ? parsed.errors : []).concat(v.errors);
     var warnings = (parsed && parsed.warnings ? parsed.warnings : []).concat(v.warnings);
+    // The UPN form's field limits are much tighter than EPC's — say so rather
+    // than quietly shipping a truncated recipient name.
+    if (lastUpn && lastUpn.clipped.length) {
+      warnings = warnings.concat(
+        'The UPN form is limited to 33 characters per name/address line and 42 for the ' +
+        'purpose, so this was shortened: ' + lastUpn.clipped.join(', ') + '.');
+    }
     var html = '';
     errors.forEach(function (m) { html += '<div class="msg error">' + esc(m) + '</div>'; });
     if (warnings.length) {
@@ -174,6 +238,24 @@
     var qr = qrcode(0, 'M'); // type 0 = auto version; EPC mandates ECC level M
     qr.addData(text, 'Byte');
     qr.make();
+    paintQr(canvas, qr);
+  }
+
+  // UPN QR, per the ZBS technical standard §5.1: version 15 (77x77) is required
+  // regardless of how much data there is, byte mode, ECC level M, ISO-8859-2
+  // declared with an ECI 000004 segment.
+  function renderUpnQr(canvas, text) {
+    var bytes = U.toLatin2Bytes(text);
+    qrcode.stringToBytes = function () { return bytes; };
+    var qr = qrcode(U.QR_VERSION, U.QR_ECC);
+    qr.addData(U.ECI_ISO_8859_2, 'ECI');
+    qr.addData(text, 'Byte');
+    qr.make();
+    qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8']; // don't leak the override
+    paintQr(canvas, qr);
+  }
+
+  function paintQr(canvas, qr) {
     var count = qr.getModuleCount();
     var quiet = 4;                       // required quiet zone (modules)
     var total = count + quiet * 2;
@@ -326,7 +408,7 @@
       row.setAttribute('data-i', String(i));
 
       var sub = errs.length ? errs[0]
-        : (p.remittance || p.recipientIban || p.executionDate || '');
+        : (A.buildRemittance(p) || p.recipientIban || p.executionDate || '');
       var amountHtml = (p.amountCents != null && p.amountCents > 0)
         ? '<span class="pay-amt">' + esc(formatEuro(p.amountCents)) + '</span>'
         : '<span class="pay-amt is-open">' +
@@ -610,10 +692,11 @@
   // Give each QR from a file a distinguishable name — saving five of them into
   // one Downloads folder as "sepa-payment-qr (3).png" helps nobody.
   function qrFileName() {
-    if (currentIndex < 0) return 'sepa-payment-qr.png';
+    var kind = qrFormat === 'upn' ? 'upn' : 'sepa';
+    if (currentIndex < 0) return kind + '-payment-qr.png';
     var slug = (fName.value || 'payment').toLowerCase()
       .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'payment';
-    return 'sepa-qr-' + (currentIndex + 1) + '-' + slug + '.png';
+    return kind + '-qr-' + (currentIndex + 1) + '-' + slug + '.png';
   }
 
   function downloadPng() {
@@ -631,7 +714,8 @@
       'Recipient: ' + fName.value,
       'IBAN: ' + A.normalizeIban(fIban.value),
       'Amount: ' + (cents ? 'EUR ' + (cents / 100).toFixed(2) : '(enter manually)'),
-      'Reference: ' + fRef.value
+      'Reference: ' + fRef.value,
+      'Purpose: ' + fPurpose.value
     ];
     var text = lines.join('\n');
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -743,8 +827,12 @@
   });
 
   ['input', 'change'].forEach(function (ev) {
-    [fName, fIban, fAmount, fRef].forEach(function (f) { f.addEventListener(ev, regenerate); });
+    [fName, fIban, fAmount, fRef, fPurpose].forEach(function (f) {
+      f.addEventListener(ev, regenerate);
+    });
   });
+  el('btn-fmt-epc').addEventListener('click', function () { setFormat('epc'); });
+  el('btn-fmt-upn').addEventListener('click', function () { setFormat('upn'); });
   el('btn-download').addEventListener('click', downloadPng);
   el('btn-copy').addEventListener('click', copyDetails);
   el('btn-again').addEventListener('click', reset);

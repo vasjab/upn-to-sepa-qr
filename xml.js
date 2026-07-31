@@ -23,11 +23,6 @@
     return String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   }
 
-  function clip(s, n) {
-    s = String(s == null ? '' : s);
-    return s.length > n ? s.slice(0, n).trim() : s;
-  }
-
   function err(msg, code) {
     var e = new Error(msg);
     e.code = code || 'NOT_XML';
@@ -266,6 +261,22 @@
     return out;
   }
 
+  // Street + city for a party. pain.001.001.03 uses free-form <AdrLine>s
+  // (first = street, rest = city); .09 uses structured StrtNm/BldgNb/PstCd/TwnNm.
+  // The UPN QR form has a street line and a city line, so this maps onto it.
+  function readAddress(party) {
+    var adr = kid(party, 'PstlAdr');
+    if (!adr) return { street: '', city: '' };
+    var lines = textsOf(kids(adr, 'AdrLine'));
+    if (lines.length) {
+      return { street: lines[0] || '', city: collapse(lines.slice(1).join(' ')) };
+    }
+    return {
+      street: collapse(txt(kid(adr, 'StrtNm')) + ' ' + txt(kid(adr, 'BldgNb'))),
+      city: collapse(txt(kid(adr, 'PstCd')) + ' ' + txt(kid(adr, 'TwnNm')))
+    };
+  }
+
   function readTransaction(tx, group, index) {
     var amtNode = path(tx, ['Amt', 'InstdAmt']) || path(tx, ['Amt', 'EqvtAmt', 'Amt']);
     var amountRaw = txt(amtNode);
@@ -276,15 +287,23 @@
     var endToEnd = txt(path(tx, ['PmtId', 'EndToEndId']));
     if (/^NOTPROVIDED$/i.test(endToEnd)) endToEnd = '';
 
+    var cdtrAddress = readAddress(kid(tx, 'Cdtr'));
+
     var p = {
       index: index,
-      // --- fields convert.js / the result view already understand ---
+      // --- the same field names convert.js produces for a scanned UPN QR, so
+      //     the EPC builder, the UPN QR builder and the result view are shared ---
       recipientName: txt(path(tx, ['Cdtr', 'Nm'])),
       recipientIban: A.normalizeIban(txt(path(tx, ['CdtrAcct', 'Id', 'IBAN']))),
+      recipientStreet: cdtrAddress.street,
+      recipientCity: cdtrAddress.city,
+      // Kept apart on purpose: the Slovenian UPN form has a separate sklic
+      // (reference) and namen (purpose) field. Only the EPC QR flattens them.
       recipientReference: rmt.reference,
       purposeText: rmt.note,
       purposeCode: txt(path(tx, ['Purp', 'Cd'])),
       amountCents: amountCents,
+      dueDate: group.executionDate,
       // --- XML-only context ---
       currency: currency,
       amountRaw: amountRaw,
@@ -293,26 +312,21 @@
       endToEndId: endToEnd,
       payerName: group.debtorName,
       payerIban: group.debtorIban,
+      payerStreet: group.debtorStreet,
+      payerCity: group.debtorCity,
       executionDate: group.executionDate,
       errors: [],
       warnings: []
     };
-
-    // Remittance text the EPC QR will carry. Precomputed here (rather than left
-    // to buildRemittance) so a user edit can be stored straight back onto it.
-    var parts = [];
-    var ref = A.formatSiReference(p.recipientReference);
-    if (ref) parts.push(ref);
-    if (p.purposeText) parts.push(p.purposeText);
-    p.remittance = clip(collapse(parts.join(' ')), 140);
 
     // Only what the XML reader knows and convert.js's validate() cannot re-derive
     // from the form fields — missing IBAN / name / amount are left to validate().
     if (currency && currency !== 'EUR') {
       // EPC069-12 is euro-only. Carrying a foreign amount over would be a silent
       // currency swap, so it is dropped and typed into the bank app instead.
-      p.errors.push('This payment is in ' + currency + ' (' + amountRaw + '). SEPA QR codes carry ' +
-        'euros only — the amount cannot travel in the QR, enter it in your bank app.');
+      p.errors.push('This payment is in ' + currency + ' (' + amountRaw + '). Payment QR codes — ' +
+        'SEPA and UPN alike — carry euros only, so the amount cannot travel in the QR. ' +
+        'Enter it in your bank app.');
       p.amountCents = null;
     } else if (p.amountCents == null && amountRaw) {
       p.warnings.push('Could not read the amount “' + amountRaw + '” from the file.');
@@ -357,9 +371,12 @@
     for (var g = 0; g < groups.length; g++) {
       var grp = groups[g];
       var reqDate = kid(grp, 'ReqdExctnDt');
+      var dbtrAddress = readAddress(kid(grp, 'Dbtr'));
       var context = {
         debtorName: txt(path(grp, ['Dbtr', 'Nm'])),
         debtorIban: A.normalizeIban(txt(path(grp, ['DbtrAcct', 'Id', 'IBAN']))),
+        debtorStreet: dbtrAddress.street,
+        debtorCity: dbtrAddress.city,
         // pain.001.001.03 puts the date inline; .09 wraps it in <Dt>.
         executionDate: txt(reqDate) || txt(kid(reqDate, 'Dt'))
       };
