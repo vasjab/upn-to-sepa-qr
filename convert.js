@@ -205,21 +205,22 @@
     return payload;
   }
 
-  // Validate a parsed UPN for the essentials needed to pay. Returns
-  // { errors: [...], warnings: [...] }.
+  // Validate the essentials needed to pay. Wording stays source-neutral: the
+  // same check runs on a scanned UPN QR and on a payment read from an XML file.
+  // Returns { errors: [...], warnings: [...] }.
   function validate(parsed) {
     var errors = [];
     var warnings = [];
     if (!parsed.recipientIban) {
-      errors.push('No recipient IBAN found in the QR code.');
+      errors.push('No recipient IBAN — there is nothing to pay to.');
     } else if (!isValidIban(parsed.recipientIban)) {
       warnings.push('The recipient IBAN failed its checksum — double-check it before paying.');
     }
     if (!parsed.recipientName) {
-      warnings.push('No recipient name found in the QR code.');
+      warnings.push('No recipient name.');
     }
     if (parsed.amountCents == null || parsed.amountCents <= 0) {
-      warnings.push('No amount was set in the QR code — enter it manually before paying.');
+      warnings.push('No amount is set — enter it manually before paying.');
     }
     return { errors: errors, warnings: warnings };
   }

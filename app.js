@@ -1,11 +1,14 @@
 /* app.js — UI glue for the UPN → SEPA (EPC) QR converter.
-   Depends on globals: jsQR, qrcode (qrcode-generator), UPN2EPC (convert.js). */
+   Depends on globals: jsQR, qrcode (qrcode-generator), UPN2EPC (convert.js),
+   SEPAXML (xml.js). */
 (function () {
   'use strict';
   var A = window.UPN2EPC;
+  var X = window.SEPAXML;
 
   var el = function (id) { return document.getElementById(id); };
   var inputCard = el('input-card');
+  var listCard = el('list-card');
   var resultCard = el('result-card');
   var camera = el('camera');
   var video = el('video');
@@ -27,8 +30,12 @@
   var cameraStarting = false;// guards the async getUserMedia window (double-tap)
   var screenTimer = null;    // screen-capture poll timer
   var lastCamScan = 0;       // throttle timestamp for the camera loop
-  var parsed = null;         // last parsed UPN
-  var purposeCode = '';      // carried through from the UPN, not user-edited
+  var parsed = null;         // payment currently shown (parsed UPN, or an XML payment)
+  var purposeCode = '';      // carried through from the UPN/XML, not user-edited
+  var payments = [];         // payments read from an XML file (empty = single-QR mode)
+  var currentIndex = -1;     // index into `payments` while viewing one of them
+  var xmlDoc = null;         // parsed XML document behind `payments` (header, warnings)
+  var xmlFileName = '';      // name of the loaded XML file, for the list header
 
   // ---- QR text decoding (encoding-aware) ----------------------------------
   // The ZBS UPN QR standard mandates ISO-8859-2 (Latin-2), so we re-decode jsQR's
@@ -73,16 +80,23 @@
   }
 
   // ---- results view --------------------------------------------------------
+  // `upn` is either a parsed UPN QR or one payment out of an XML file — both
+  // expose the same recipient/amount/reference fields, so this view is shared.
   function showResult(upn) {
     parsed = upn;
     purposeCode = upn.purposeCode || '';
     fName.value = upn.recipientName || '';
     fIban.value = A.normalizeIban(upn.recipientIban) || '';
     fAmount.value = centsToEuros(upn.amountCents);
-    fRef.value = A.buildRemittance(upn);
+    // XML payments carry a precomputed remittance (and keep the user's edits to
+    // it); a scanned UPN derives one from its reference + purpose text.
+    fRef.value = upn.remittance != null ? upn.remittance : A.buildRemittance(upn);
 
+    clearInputError();
     inputCard.classList.add('hidden');
+    listCard.classList.add('hidden');
     resultCard.classList.remove('hidden');
+    renderListNav();
     // Re-trigger the entrance animation each time we land on a result.
     resultCard.classList.remove('reveal');
     void resultCard.offsetWidth;
@@ -99,6 +113,15 @@
   // Rebuild the EPC payload + QR from the (possibly edited) form fields.
   function regenerate() {
     var cents = eurosToCents(fAmount.value);
+    // Keep edits on an XML payment so stepping through the list and back
+    // doesn't throw them away.
+    if (currentIndex >= 0 && payments[currentIndex]) {
+      var p = payments[currentIndex];
+      p.recipientName = fName.value;
+      p.recipientIban = fIban.value;
+      p.amountCents = cents;
+      p.remittance = fRef.value;
+    }
     var payload = A.buildEpcPayload({
       name: fName.value,
       iban: fIban.value,
@@ -118,13 +141,25 @@
 
   function renderMessages(view) {
     var v = A.validate(view);
+    // Issues the XML reader found (foreign currency, unreadable amount…) sit on
+    // the payment itself and can't be re-derived from the form fields.
+    var errors = (parsed && parsed.errors ? parsed.errors : []).concat(v.errors);
+    var warnings = (parsed && parsed.warnings ? parsed.warnings : []).concat(v.warnings);
     var html = '';
-    v.errors.forEach(function (m) { html += '<div class="msg error">' + esc(m) + '</div>'; });
-    if (v.warnings.length) {
+    errors.forEach(function (m) { html += '<div class="msg error">' + esc(m) + '</div>'; });
+    if (warnings.length) {
       html += '<div class="msg warn"><strong>Double-check before paying:</strong><ul>' +
-        v.warnings.map(function (m) { return '<li>' + esc(m) + '</li>'; }).join('') + '</ul></div>';
+        warnings.map(function (m) { return '<li>' + esc(m) + '</li>'; }).join('') + '</ul></div>';
     }
     messages.innerHTML = html;
+
+    // Don't claim "Payment ready" above a red box saying it isn't.
+    var broken = errors.length > 0;
+    resultCard.classList.toggle('has-error', broken);
+    el('result-title').textContent = broken ? 'Needs a fix' : 'Payment ready';
+    el('result-note').textContent = broken
+      ? 'Complete the details below, then scan'
+      : 'Review, then scan below to pay';
   }
 
   function esc(s) {
@@ -162,6 +197,7 @@
   function handleDecodedText(text) {
     try {
       var upn = A.parseUpnQr(text);
+      clearPayments(); // a scanned code stands alone, not part of a loaded file
       showResult(upn);
     } catch (e) {
       if (e && e.code === 'NOT_UPN') {
@@ -172,8 +208,165 @@
     }
   }
 
+  // ---- XML payment files (ISO 20022 pain.001) ------------------------------
+  // Read as bytes, then decode with whatever encoding the XML declaration names.
+  // Bank exports are usually UTF-8 but windows-1250 / ISO-8859-2 still turn up,
+  // and getting this wrong mangles č/š/ž in recipient names.
+  function decodeXmlBytes(buffer) {
+    var bytes = new Uint8Array(buffer);
+    if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(bytes);
+    if (bytes[0] === 0xFE && bytes[1] === 0xFF) return new TextDecoder('utf-16be').decode(bytes);
+    var head = '';
+    for (var i = 0; i < Math.min(bytes.length, 256); i++) head += String.fromCharCode(bytes[i]);
+    var m = head.match(/<\?xml[^>]*encoding\s*=\s*["']([\w-]+)["']/i);
+    if (m) {
+      try { return new TextDecoder(m[1]).decode(bytes); }
+      catch (e) { /* unknown label — fall through to UTF-8 */ }
+    }
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  function handleXmlFile(file) {
+    if (!file) return;
+    clearInputError();
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text;
+      try { text = decodeXmlBytes(reader.result); }
+      catch (e) { showInputError('Could not read that file as text.'); return; }
+      handleXmlText(text, file.name);
+    };
+    reader.onerror = function () { showInputError('Could not open that file.'); };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function handleXmlText(text, fileName) {
+    var doc;
+    try {
+      doc = X.parseSepaXml(text);
+    } catch (e) {
+      showInputError(e && e.message ? e.message : 'Could not read that XML file.');
+      return;
+    }
+    payments = doc.payments;
+    xmlDoc = doc;
+    xmlFileName = fileName || '';
+    currentIndex = -1;
+    parsed = null;
+    renderList();
+    // A single payment needs no list — go straight to its QR.
+    if (payments.length === 1) showPaymentAt(0);
+    else showList();
+  }
+
+  function clearPayments() {
+    payments = [];
+    xmlDoc = null;
+    xmlFileName = '';
+    currentIndex = -1;
+  }
+
+  function showList() {
+    currentIndex = -1;
+    parsed = null;
+    renderList(); // pick up any edits made in the detail view
+    clearInputError();
+    inputCard.classList.add('hidden');
+    resultCard.classList.add('hidden');
+    listCard.classList.remove('hidden');
+    listCard.classList.remove('reveal');
+    void listCard.offsetWidth;
+    listCard.classList.add('reveal');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  // Errors that make a payment unpayable — the XML reader's own plus the
+  // shared EPC validation, so a row flags exactly what the detail view will.
+  function paymentErrors(p) {
+    return (p.errors || []).concat(A.validate({
+      recipientIban: A.normalizeIban(p.recipientIban),
+      recipientName: (p.recipientName || '').trim(),
+      amountCents: p.amountCents
+    }).errors);
+  }
+
+  function formatEuro(cents) {
+    var s = (cents / 100).toFixed(2).split('.');
+    return '€' + s[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + s[1];
+  }
+
+  function renderList() {
+    if (!xmlDoc) return;
+    var total = 0, counted = 0;
+    payments.forEach(function (p) {
+      if (p.amountCents != null && p.amountCents > 0) { total += p.amountCents; counted++; }
+    });
+
+    el('list-title').textContent = payments.length + ' payment' + (payments.length === 1 ? '' : 's');
+    var note = [];
+    if (xmlFileName) note.push(xmlFileName);
+    if (counted) {
+      note.push(formatEuro(total) + (counted < payments.length
+        ? ' (' + counted + ' of ' + payments.length + ')' : ''));
+    }
+    else if (xmlDoc.header.initiatingParty) note.push(xmlDoc.header.initiatingParty);
+    el('list-note').textContent = note.join(' · ');
+
+    el('list-messages').innerHTML = xmlDoc.warnings.length
+      ? '<div class="msg warn">' + xmlDoc.warnings.map(esc).join(' ') + '</div>'
+      : '';
+
+    var box = el('payment-list');
+    box.innerHTML = '';
+    payments.forEach(function (p, i) {
+      var errs = paymentErrors(p);
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'pay-row' + (errs.length ? ' has-error' : '');
+      row.setAttribute('data-i', String(i));
+
+      var sub = errs.length ? errs[0]
+        : (p.remittance || p.recipientIban || p.executionDate || '');
+      var amountHtml = (p.amountCents != null && p.amountCents > 0)
+        ? '<span class="pay-amt">' + esc(formatEuro(p.amountCents)) + '</span>'
+        : '<span class="pay-amt is-open">' +
+            esc(p.currency && p.currency !== 'EUR' ? p.amountRaw + ' ' + p.currency : 'no amount') +
+          '</span>';
+
+      row.innerHTML =
+        '<span class="pay-main">' +
+          '<span class="pay-name">' + esc(p.recipientName || '(no recipient name)') + '</span>' +
+          '<span class="pay-sub' + (errs.length ? ' is-error' : '') + '">' + esc(sub) + '</span>' +
+        '</span>' +
+        '<span class="pay-right">' + amountHtml +
+          '<span class="pay-go" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>' +
+        '</span>';
+
+      row.addEventListener('click', function () { showPaymentAt(i); });
+      box.appendChild(row);
+    });
+  }
+
+  function showPaymentAt(i) {
+    if (i < 0 || i >= payments.length) return;
+    currentIndex = i;
+    showResult(payments[i]);
+  }
+
+  // The back / prev / next strip, shown only while stepping through a file.
+  function renderListNav() {
+    var nav = el('list-nav');
+    if (currentIndex < 0 || payments.length < 2) { nav.classList.add('hidden'); return; }
+    nav.classList.remove('hidden');
+    el('nav-pos').textContent = (currentIndex + 1) + ' / ' + payments.length;
+    el('btn-prev').disabled = currentIndex === 0;
+    el('btn-next').disabled = currentIndex === payments.length - 1;
+  }
+
   function showInputError(msg) {
+    clearPayments();
     inputCard.classList.remove('hidden');
+    listCard.classList.add('hidden');
     resultCard.classList.add('hidden');
     var box = el('input-buttons');
     var existing = document.getElementById('input-error');
@@ -414,10 +607,19 @@
   }
 
   // ---- actions -------------------------------------------------------------
+  // Give each QR from a file a distinguishable name — saving five of them into
+  // one Downloads folder as "sepa-payment-qr (3).png" helps nobody.
+  function qrFileName() {
+    if (currentIndex < 0) return 'sepa-payment-qr.png';
+    var slug = (fName.value || 'payment').toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'payment';
+    return 'sepa-qr-' + (currentIndex + 1) + '-' + slug + '.png';
+  }
+
   function downloadPng() {
     try {
       var link = document.createElement('a');
-      link.download = 'sepa-payment-qr.png';
+      link.download = qrFileName();
       link.href = qrCanvas.toDataURL('image/png');
       document.body.appendChild(link); link.click(); link.remove();
     } catch (e) { showToast('Could not save image'); }
@@ -450,9 +652,11 @@
 
   function reset() {
     parsed = null;
+    clearPayments();
     stopCamera();
     stopScreenCapture();
     resultCard.classList.add('hidden');
+    listCard.classList.add('hidden');
     inputCard.classList.remove('hidden');
     clearInputError();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -470,6 +674,20 @@
     e.target.value = ''; // allow re-selecting the same file
   });
 
+  el('btn-xml').addEventListener('click', function () { el('xml-input').click(); });
+  el('xml-input').addEventListener('change', function (e) {
+    if (e.target.files && e.target.files[0]) {
+      stopCamera(); stopScreenCapture();
+      handleXmlFile(e.target.files[0]);
+    }
+    e.target.value = '';
+  });
+
+  el('btn-list-again').addEventListener('click', reset);
+  el('btn-back-list').addEventListener('click', showList);
+  el('btn-prev').addEventListener('click', function () { showPaymentAt(currentIndex - 1); });
+  el('btn-next').addEventListener('click', function () { showPaymentAt(currentIndex + 1); });
+
   // "Capture screen" — only offered where it actually works: desktop browsers
   // and Android Chrome. iOS/iPadOS Safari expose the API but can't capture the
   // screen, so we hide the button there and point users at screenshot+upload.
@@ -484,7 +702,11 @@
 
   el('btn-paste').addEventListener('click', function () {
     var t = el('paste-text').value;
-    if (t.trim()) { stopCamera(); stopScreenCapture(); handleDecodedText(t); }
+    if (!t.trim()) return;
+    stopCamera(); stopScreenCapture();
+    // The same box takes either a decoded UPN QR payload or a whole pain.001 file.
+    if (X.looksLikeXml(t)) handleXmlText(t, '');
+    else handleDecodedText(t);
   });
 
   // Paste a QR screenshot from the clipboard anywhere.
@@ -497,6 +719,27 @@
         if (file) { e.preventDefault(); stopCamera(); stopScreenCapture(); handleFile(file); return; }
       }
     }
+  });
+
+  // Drag & drop — the natural desktop gesture for a freshly exported XML batch.
+  // Files are read locally; the CSP blocks any network use regardless.
+  function isXmlFile(file) {
+    return /\.xml$/i.test(file.name || '') || /xml/i.test(file.type || '');
+  }
+  document.addEventListener('dragover', function (e) {
+    if (e.dataTransfer && e.dataTransfer.types &&
+        Array.prototype.indexOf.call(e.dataTransfer.types, 'Files') !== -1) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  });
+  document.addEventListener('drop', function (e) {
+    var file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!file) return;
+    e.preventDefault();
+    stopCamera(); stopScreenCapture();
+    if (isXmlFile(file)) handleXmlFile(file);
+    else handleFile(file);
   });
 
   ['input', 'change'].forEach(function (ev) {

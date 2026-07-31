@@ -137,5 +137,179 @@ let utf8Fatal = false;
 try { new TextDecoder('utf-8', {fatal:true}).decode(bytes); } catch(e){ utf8Fatal = true; }
 ok(utf8Fatal, 'Latin-2 Slovenian bytes are rejected by strict UTF-8 (heuristic works)');
 
+// =====================================================================
+// xml.js — ISO 20022 pain.001 (SEPA credit transfer) file parsing
+// =====================================================================
+const X = require('./xml.js');
+
+// Mirrors a real Slovenian e-banking export: two PmtInf groups, one with a
+// structured SI reference, one with free-text Ustrd remittance.
+const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.001.001.03">
+  <CstmrCdtTrfInitn>
+    <GrpHdr>
+      <MsgId>2026-07-23T15:52:32.780/0001</MsgId>
+      <CreDtTm>2026-07-23T15:52:32.780</CreDtTm>
+      <NbOfTxs>2</NbOfTxs>
+      <CtrlSum>32768.46</CtrlSum>
+      <InitgPty><Nm>Alpine Nation d.o.o.</Nm></InitgPty>
+    </GrpHdr>
+    <PmtInf>
+      <PmtInfId>96109724</PmtInfId>
+      <PmtMtd>TRF</PmtMtd>
+      <ReqdExctnDt>2026-07-31</ReqdExctnDt>
+      <Dbtr><Nm>Alpine Nation d.o.o.</Nm></Dbtr>
+      <DbtrAcct><Id><IBAN>SI56101000058610208</IBAN></Id><Ccy>EUR</Ccy></DbtrAcct>
+      <DbtrAgt><FinInstnId><BIC>BAKOSI2X</BIC></FinInstnId></DbtrAgt>
+      <CdtTrfTxInf>
+        <PmtId><EndToEndId>SI005126080</EndToEndId></PmtId>
+        <Amt><InstdAmt Ccy="EUR">4208.16</InstdAmt></Amt>
+        <CdtrAgt><FinInstnId><BIC>BSLJSI2X</BIC></FinInstnId></CdtrAgt>
+        <Cdtr><Nm>PREHODNI DAV&#268;NI PODRA&#268;UN</Nm></Cdtr>
+        <CdtrAcct><Id><IBAN>SI56011008881000030</IBAN></Id></CdtrAcct>
+        <Purp><Cd>VATX</Cd></Purp>
+        <RmtInf>
+          <Strd>
+            <CdtrRefInf><Tp><CdOrPrtry><Cd>SCOR</Cd></CdOrPrtry></Tp><Ref>SI1911414928-62006</Ref></CdtrRefInf>
+            <AddtlRmtInf>Pla&#269;ilo DDV za: 6.2026</AddtlRmtInf>
+          </Strd>
+        </RmtInf>
+      </CdtTrfTxInf>
+    </PmtInf>
+    <PmtInf>
+      <PmtInfId>96109725</PmtInfId>
+      <ReqdExctnDt>2026-07-24</ReqdExctnDt>
+      <Dbtr><Nm>Alpine Nation d.o.o.</Nm></Dbtr>
+      <DbtrAcct><Id><IBAN>SI56101000058610208</IBAN></Id></DbtrAcct>
+      <CdtTrfTxInf>
+        <PmtId><EndToEndId>NOTPROVIDED</EndToEndId></PmtId>
+        <Amt><InstdAmt Ccy="EUR">28560.30</InstdAmt></Amt>
+        <Cdtr><Nm>FURS</Nm></Cdtr>
+        <CdtrAcct><Id><IBAN>SI56011006000043576</IBAN></Id></CdtrAcct>
+        <Purp><Cd>VATX</Cd></Purp>
+        <RmtInf><Ustrd>SI/SI11414928/Q2.2026</Ustrd></RmtInf>
+      </CdtTrfTxInf>
+    </PmtInf>
+  </CstmrCdtTrfInitn>
+</Document>`;
+
+const doc = X.parseSepaXml(sampleXml);
+eq(doc.payments.length, 2, 'two payments read from the file');
+eq(doc.warnings, [], 'declared NbOfTxs matches the payments read');
+eq(doc.header.declaredCount, 2, 'GrpHdr NbOfTxs');
+eq(doc.header.declaredSum, 3276846, 'GrpHdr CtrlSum -> cents');
+eq(doc.header.initiatingParty, 'Alpine Nation d.o.o.', 'initiating party');
+
+const x0 = doc.payments[0];
+eq(x0.recipientName, 'PREHODNI DAVČNI PODRAČUN', 'creditor name (numeric entities decoded)');
+eq(x0.recipientIban, 'SI56011008881000030', 'creditor IBAN');
+eq(x0.amountCents, 420816, 'amount 4208.16 -> cents');
+eq(x0.currency, 'EUR', 'currency from the Ccy attribute');
+eq(x0.purposeCode, 'VATX', 'purpose code');
+eq(x0.recipientBic, 'BSLJSI2X', 'creditor BIC');
+eq(x0.endToEndId, 'SI005126080', 'end-to-end id');
+eq(x0.executionDate, '2026-07-31', 'execution date from the parent PmtInf');
+eq(x0.payerName, 'Alpine Nation d.o.o.', 'debtor name from the parent PmtInf');
+eq(x0.recipientReference, 'SI1911414928-62006', 'structured SI reference');
+eq(x0.remittance, 'SI19 11414928-62006 Plačilo DDV za: 6.2026', 'remittance = formatted ref + AddtlRmtInf');
+eq(x0.errors, [], 'EUR payment has no errors');
+
+const x1 = doc.payments[1];
+eq(x1.recipientName, 'FURS', 'second creditor name');
+eq(x1.amountCents, 2856030, 'amount 28560.30 -> cents');
+eq(x1.endToEndId, '', 'NOTPROVIDED end-to-end id dropped');
+eq(x1.recipientReference, '', 'free-text Ustrd is not treated as a reference');
+eq(x1.remittance, 'SI/SI11414928/Q2.2026', 'Ustrd carried verbatim into the remittance');
+
+// The whole point: each payment produces a scannable EPC payload.
+const epcX0 = A.buildEpcPayload({
+  name: x0.recipientName, iban: x0.recipientIban, bic: '',
+  amountCents: x0.amountCents, purposeCode: x0.purposeCode, remittance: x0.remittance
+}).split('\n');
+eq(epcX0[5], 'PREHODNI DAVČNI PODRAČUN', 'XML payment -> EPC beneficiary name');
+eq(epcX0[6], 'SI56011008881000030', 'XML payment -> EPC IBAN');
+eq(epcX0[7], 'EUR4208.16', 'XML payment -> EPC amount');
+eq(epcX0[10], 'SI19 11414928-62006 Plačilo DDV za: 6.2026', 'XML payment -> EPC remittance');
+
+// --- amount parsing is exact (no float drift) ---
+eq(X.amountToCents('4208.16'), 420816, 'decimal amount -> cents');
+eq(X.amountToCents('0.07'), 7, 'sub-euro amount');
+eq(X.amountToCents('1234'), 123400, 'integer amount -> cents');
+eq(X.amountToCents('1.005'), 101, 'third decimal rounds half up');
+eq(X.amountToCents('1.004'), 100, 'third decimal rounds down');
+eq(X.amountToCents('1.1'), 110, 'single decimal digit padded');
+eq(X.amountToCents('8.29'), 829, 'amount that float math would drift on');
+eq(X.amountToCents(''), null, 'empty amount -> null');
+eq(X.amountToCents('12,50'), null, 'comma decimal is not ISO 20022 -> null');
+eq(X.amountToCents('-5.00'), null, 'negative amount -> null');
+eq(X.amountToCents('99999999999999.00'), null, 'absurd amount -> null');
+
+// --- non-EUR payments cannot carry their amount in an EPC QR ---
+const usdDoc = X.parseSepaXml(sampleXml.replace('Ccy="EUR">4208.16', 'Ccy="USD">4208.16'));
+eq(usdDoc.payments[0].amountCents, null, 'non-EUR amount is dropped, not silently converted');
+ok(usdDoc.payments[0].errors.length === 1, 'non-EUR payment reports an error');
+ok(/USD/.test(usdDoc.payments[0].errors[0]), 'the error names the actual currency');
+
+// --- namespace prefixes, self-closing tags, CDATA, comments ---
+const prefixed = `<?xml version="1.0"?>
+<p:Document xmlns:p="urn:iso:std:iso:20022:tech:xsd:pain.001.001.09">
+  <!-- exported by the bank -->
+  <p:CstmrCdtTrfInitn>
+    <p:GrpHdr><p:NbOfTxs>1</p:NbOfTxs></p:GrpHdr>
+    <p:PmtInf>
+      <p:ReqdExctnDt><p:Dt>2026-08-01</p:Dt></p:ReqdExctnDt>
+      <p:Dbtr><p:Nm>Payer</p:Nm></p:Dbtr>
+      <p:CdtTrfTxInf>
+        <p:Amt><p:InstdAmt Ccy="EUR">10.00</p:InstdAmt></p:Amt>
+        <p:CdtrAgt><p:FinInstnId><p:BICFI>BSLJSI2X</p:BICFI></p:FinInstnId></p:CdtrAgt>
+        <p:Cdtr><p:Nm><![CDATA[Mercator & co]]></p:Nm></p:Cdtr>
+        <p:CdtrAcct><p:Id><p:IBAN>SI56263300012039086</p:IBAN></p:Id></p:CdtrAcct>
+        <p:Purp/>
+        <p:RmtInf><p:Ustrd>Racun 5</p:Ustrd><p:Ustrd>hvala</p:Ustrd></p:RmtInf>
+      </p:CdtTrfTxInf>
+    </p:PmtInf>
+  </p:CstmrCdtTrfInitn>
+</p:Document>`;
+const pd = X.parseSepaXml(prefixed);
+eq(pd.payments.length, 1, 'namespace-prefixed file parses');
+eq(pd.payments[0].recipientName, 'Mercator & co', 'CDATA text taken verbatim');
+eq(pd.payments[0].recipientIban, 'SI56263300012039086', 'prefixed IBAN');
+eq(pd.payments[0].recipientBic, 'BSLJSI2X', 'pain.001.001.09 BICFI read as the BIC');
+eq(pd.payments[0].executionDate, '2026-08-01', 'pain.001.001.09 ReqdExctnDt/Dt');
+eq(pd.payments[0].purposeCode, '', 'self-closing <Purp/> yields no purpose code');
+eq(pd.payments[0].remittance, 'Racun 5 hvala', 'repeated Ustrd lines joined');
+
+// --- header count mismatch is surfaced, not silently accepted ---
+const miscount = X.parseSepaXml(sampleXml.replace('<NbOfTxs>2</NbOfTxs>', '<NbOfTxs>3</NbOfTxs>'));
+ok(miscount.warnings.length === 1, 'NbOfTxs mismatch produces a warning');
+eq(miscount.payments.length, 2, 'payments are still returned on a count mismatch');
+
+// --- rejected inputs ---
+function throwsWith(fn, code, msg) {
+  let got = null;
+  try { fn(); } catch (e) { got = e.code; }
+  ok(got === code, msg + ' (got ' + got + ')');
+}
+throwsWith(() => X.parseSepaXml('UPNQR\n\n\n'), 'NOT_XML', 'plain text -> NOT_XML');
+throwsWith(() => X.parseSepaXml('<a><b></a>'), 'NOT_XML', 'mismatched tags -> NOT_XML');
+throwsWith(() => X.parseSepaXml('<a><b></b>'), 'NOT_XML', 'unclosed element -> NOT_XML');
+throwsWith(() => X.parseSepaXml('<!DOCTYPE x [<!ENTITY a "b">]><a/>'), 'NOT_XML', 'DOCTYPE refused');
+throwsWith(() => X.parseSepaXml('<Document><Foo/></Document>'), 'NOT_SEPA', 'non-SEPA XML -> NOT_SEPA');
+throwsWith(
+  () => X.parseSepaXml('<Document><CstmrDrctDbtInitn><PmtInf/></CstmrDrctDbtInitn></Document>'),
+  'DIRECT_DEBIT', 'pain.008 direct debit -> DIRECT_DEBIT');
+throwsWith(
+  () => X.parseSepaXml('<Document><CstmrCdtTrfInitn><PmtInf><Dbtr><Nm>x</Nm></Dbtr></PmtInf></CstmrCdtTrfInitn></Document>'),
+  'NO_PAYMENTS', 'credit-transfer file with no transactions -> NO_PAYMENTS');
+
+// --- attribute values may contain '>' ---
+const gtAttr = X.parseXml('<a><b n="x&gt;y">t</b></a>');
+eq(gtAttr.children[0].attrs.n, 'x>y', 'entity-encoded > inside an attribute');
+eq(X.parseXml('<a><b n="x>y">t</b></a>').children[0].attrs.n, 'x>y', 'raw > inside a quoted attribute');
+
+// --- routing helper ---
+ok(X.looksLikeXml('  <?xml version="1.0"?><Document/>'), 'XML text detected');
+ok(!X.looksLikeXml('UPNQR\n\n'), 'UPN QR text is not XML');
+
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

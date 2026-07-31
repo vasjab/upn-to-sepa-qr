@@ -7,8 +7,9 @@ A tiny, mobile-first web app that scans a **Slovenian UPN payment QR code** (the
 Why it's needed: a Slovenian UPN QR is its **own** format. Foreign fintech apps cannot read it. This app converts UPN → EPC so you can pay a Slovenian bill from a non-Slovenian account.
 
 - **100% client-side.** Your payment data never leaves the device — no server, no tracking, no build step.
-- Four ways to input a code: **scan with camera**, **capture screen**, **upload an image**, or **paste a screenshot** (⌘V / Ctrl V) — plus a raw-text fallback.
-- Handles Slovenian characters (č/š/ž) correctly (UPN QR is ISO-8859-2).
+- Five ways to input: **scan with camera**, **capture screen**, **upload an image**, **paste a screenshot** (⌘V / Ctrl V), or **upload a bank XML file** — plus a raw-text fallback.
+- **Batch mode:** feed it a SEPA payment order (ISO 20022 **pain.001** XML, the file e-banking and accounting packages export) and get **one QR per payment**, with a list to step through. See [Bank XML files](#bank-xml-files-pain001).
+- Handles Slovenian characters (č/š/ž) correctly (UPN QR is ISO-8859-2; XML files are decoded per their own declared encoding).
 - Editable fields — fix the amount on open-amount bills, tweak the reference — the QR updates live.
 - IBAN checksum + basic validation, with plain-language warnings.
 
@@ -38,6 +39,22 @@ For an even stronger guarantee when self-hosting, add these response headers (CS
 
 Always double-check the recipient, IBAN and amount in your bank app before confirming.
 
+## Bank XML files (pain.001)
+
+Slovenian e-banking portals and accounting packages (Minimax, Vasco, eDavki…) export a payment order as an **ISO 20022 pain.001** XML file — a SEPA credit-transfer batch. Instead of paying it from a Slovenian bank, drop that file here (**Bank XML file**, or drag it onto the page) and every transaction in it becomes a scannable SEPA QR.
+
+- One row per `<CdtTrfTxInf>`, showing recipient, reference and amount, with the batch total in the header.
+- Tap a row for the usual editable detail view + QR, then step through with **‹ ›**. Edits survive navigation and flow back into the list.
+- A single-payment file skips the list and goes straight to the QR.
+- Supported shapes: `pain.001.001.03` and `.09`, namespace-prefixed or not, structured (`Strd/CdtrRefInf/Ref` + `AddtlRmtInf`) and unstructured (`Ustrd`) remittance, `BIC` or `BICFI`.
+- Sanity checks: IBAN checksums, and the header's `NbOfTxs` is compared against the transactions actually read.
+
+**Currency:** EPC QR codes are **euro-only**. A non-EUR payment is still listed, but its amount is deliberately left out of the QR (rather than silently carried over as if it were euros) and flagged in red — enter that one manually.
+
+**Direct debits** (`pain.008`) are rejected with a clear message; there's nothing to pay from your side.
+
+Nothing is uploaded: the file is read with `FileReader` and parsed in-page. The XML reader is a small, dependency-free parser that refuses `DOCTYPE` outright, so no entity expansion is possible.
+
 ## Run locally
 
 Camera access needs a secure context (`https://` or `http://localhost`), so serve it — don't open `index.html` via `file://`:
@@ -61,17 +78,23 @@ Any of these serves over HTTPS, so the camera works on a phone. You can also **A
 ## How it works
 
 ```
-camera / photo / paste
-        │  jsQR decodes the QR to bytes → decoded as ISO-8859-2 (UPN spec)
-        ▼
-   parse UPN (convert.js) ── 20 positional fields
-        │  map recipient IBAN, name, amount (cents), purpose, sklic
-        ▼
+camera / photo / paste              bank XML file (drop or pick)
+        │                                    │  read as bytes → decoded per the
+        │  jsQR decodes the QR to bytes      │  <?xml encoding=…?> declaration
+        │  → decoded as ISO-8859-2 (UPN)     ▼
+        ▼                            parse pain.001 (xml.js) ── PmtInf → CdtTrfTxInf*
+   parse UPN (convert.js)                    │  one record per transaction,
+   ── 20 positional fields                   │  same field names as a parsed UPN
+        │                                    │
+        └────────────────┬───────────────────┘
+                         ▼
    build EPC payload (BCD / 002 / UTF-8 / SCT / … / EUR amount / remittance)
         │  ≤ 331 bytes, ECC level M
         ▼
    render EPC QR (qrcode-generator) → your bank app scans it
 ```
+
+`xml.js` deliberately emits records shaped like a parsed UPN QR (`recipientName`, `recipientIban`, `amountCents`, `purposeCode`, …), so the EPC builder, the validation and the whole result view are shared between both input paths rather than duplicated.
 
 ## Files
 
@@ -79,8 +102,9 @@ camera / photo / paste
 |---|---|
 | `index.html` | Markup + layout, CSP, social/OpenGraph tags |
 | `styles.css` | Mobile-first styles, light/dark |
-| `app.js` | Camera / screen / photo / paste decode, live QR rendering, UI |
+| `app.js` | Camera / screen / photo / paste / XML input, payment list, live QR rendering, UI |
 | `convert.js` | Pure UPN→EPC logic (no DOM) — the tested core |
+| `xml.js` | Pure pain.001 (SEPA XML) reader (no DOM) — its own minimal XML parser |
 | `sw.js` | Service worker — offline capability (network-first shell) |
 | `test.js` | Node unit + round-trip tests: `node test.js` |
 | `vendor/jsQR.js` | QR **decoding** (vendored) |
@@ -115,7 +139,9 @@ To refresh `og.png` after editing `og-template.html`:
 ## Tests
 
 ```bash
-node test.js      # 50 assertions: parsing, amount, references, EPC mapping, byte cap, ISO-8859-2
+node test.js      # 110 assertions: UPN parsing, amounts, references, EPC mapping, byte cap,
+                  # ISO-8859-2, and pain.001 XML parsing (namespaces, CDATA, entities,
+                  # exact cent arithmetic, non-EUR handling, malformed-input rejection)
 ```
 
 The browser pipeline is also round-trip verified: a UPN QR is encoded, decoded with jsQR, converted, re-rendered as an EPC QR, and decoded again — confirming the output is scannable and carries the correct data.

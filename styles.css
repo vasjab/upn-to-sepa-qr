@@ -220,6 +220,67 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .result-title { font-weight: 750; font-size: 1.05rem; letter-spacing: -0.01em; }
 .result-note { color: var(--muted); font-size: 0.82rem; }
 
+.badge-list { background: linear-gradient(135deg, var(--a1), var(--a2)); box-shadow: 0 8px 20px rgba(109, 94, 252, 0.4); }
+/* A payment that can't be paid as-is gets a red badge instead of the green tick. */
+.card.has-error .badge-ok { background: linear-gradient(135deg, #ff7a7a, #e0453f); box-shadow: 0 8px 20px rgba(255, 80, 80, 0.4); }
+.card.has-error .badge-ok svg { display: none; }
+.card.has-error .badge-ok::after { content: "!"; font-size: 1.25rem; font-weight: 800; color: #fff; }
+
+/* ---- Payment list (from an XML file) ---- */
+.pay-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px; }
+.pay-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+  padding: 13px 14px; border-radius: 14px; cursor: pointer; font: inherit; color: var(--ink);
+  background: var(--field); border: 1px solid var(--field-border);
+  transition: transform .12s var(--ease), background .18s, border-color .18s;
+  -webkit-tap-highlight-color: transparent;
+}
+.pay-row:hover { background: rgba(255,255,255,0.08); border-color: rgba(255,255,255,0.16); }
+@media (prefers-color-scheme: light) { .pay-row:hover { background: rgba(10,20,50,0.06); } }
+.pay-row:active { transform: scale(0.985); }
+.pay-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pay-row.has-error { border-color: rgba(255, 80, 80, 0.35); background: var(--danger-bg); }
+
+.pay-main { flex: 1; min-width: 0; }
+.pay-name {
+  display: block; font-weight: 650; font-size: 0.95rem; letter-spacing: -0.01em;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pay-sub {
+  display: block; color: var(--faint); font-size: 0.76rem; margin-top: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pay-sub.is-error { color: var(--danger); }
+.pay-right { display: flex; align-items: center; gap: 8px; flex: none; }
+.pay-amt { font-weight: 700; font-size: 0.95rem; font-variant-numeric: tabular-nums; }
+.pay-amt.is-open { color: var(--warn); font-weight: 650; font-size: 0.82rem; }
+.pay-go { color: var(--faint); display: grid; place-items: center; }
+.pay-go svg { width: 17px; height: 17px; }
+
+/* ---- Detail nav (when a payment came from a list) ---- */
+.list-nav {
+  display: flex; align-items: center; gap: 10px; margin: -4px 0 14px;
+  padding-bottom: 12px; border-bottom: 1px solid var(--hair);
+}
+.nav-back {
+  display: inline-flex; align-items: center; gap: 3px; padding: 6px 10px 6px 6px;
+  border: none; border-radius: 10px; background: transparent; cursor: pointer;
+  font: inherit; font-size: 0.86rem; font-weight: 650; color: var(--accent);
+  -webkit-tap-highlight-color: transparent;
+}
+.nav-back:hover { background: var(--field); }
+.nav-back svg { width: 16px; height: 16px; }
+.nav-pos { margin-left: auto; color: var(--faint); font-size: 0.78rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.nav-btns { display: flex; gap: 6px; }
+.nav-btns button {
+  width: 34px; height: 34px; display: grid; place-items: center; cursor: pointer;
+  border-radius: 10px; background: var(--field); border: 1px solid var(--field-border);
+  color: var(--ink); -webkit-tap-highlight-color: transparent;
+}
+.nav-btns button svg { width: 16px; height: 16px; }
+.nav-btns button:disabled { opacity: 0.35; cursor: default; }
+.nav-back:focus-visible, .nav-btns button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 .field { margin-bottom: 13px; }
 .field label {
   display: block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
