@@ -1,34 +1,41 @@
-# UPN → SEPA QR
+# UPN · HUB-3 → SEPA QR
 
 **Live:** https://vasjab.github.io/upn-to-sepa-qr/
 
-A tiny, mobile-first web app that scans a **Slovenian UPN payment QR code** (the one printed on _položnice_ / UPN bills that Slovenian bank apps read to pre-fill a payment) and turns it into a **SEPA EPC QR code** (a.k.a. _GiroCode_ / EPC069-12) — the standard that **N26**, **Wise**, **bunq** and most EU banking apps scan to pre-fill a SEPA transfer.
+A tiny, mobile-first web app that reads the payment code printed on a **Slovenian** or **Croatian** bill and turns it into a **SEPA EPC QR code** (a.k.a. _GiroCode_ / EPC069-12) — the standard that **N26**, **Wise**, **bunq** and most EU banking apps scan to pre-fill a SEPA transfer.
 
-Why it's needed: a Slovenian UPN QR is its **own** format. Foreign fintech apps cannot read it. This app converts UPN → EPC so you can pay a Slovenian bill from a non-Slovenian account.
+Two national formats in, one international format out:
+
+| | Country | What's on the bill |
+|---|---|---|
+| 🇸🇮 | Slovenia | **UPN QR** — the QR on a _položnica_ / UPN bill |
+| 🇭🇷 | Croatia | **HUB-3A** — the wide barcode on a _uplatnica_ / *nalog za nacionalna plaćanja*. It's **PDF417, not a QR**, which is why generic QR tools can't see it. |
+
+Why it's needed: both are **national** formats that foreign fintech apps cannot read. This app converts either one to EPC so you can pay a Slovenian or Croatian bill from a non-domestic account.
 
 It also goes the other way: give it a bank's **pain.001 XML** payment order and it emits a QR per payment, in **either** format — EPC for foreign apps, or **UPN QR** for Slovenian ones.
 
 - **100% client-side.** Your payment data never leaves the device — no server, no tracking, no build step.
-- Five ways to input: **scan with camera**, **capture screen**, **upload an image**, **paste a screenshot** (⌘V / Ctrl V), or **upload a bank XML file** — plus a raw-text fallback.
+- Five ways to input: **scan with camera**, **capture screen**, **upload an image**, **paste a screenshot** (⌘V / Ctrl V), or **upload a bank XML file** — plus a raw-text fallback. Every image path reads **both** QR and PDF417.
 - **Batch mode:** feed it a SEPA payment order (ISO 20022 **pain.001** XML, the file e-banking and accounting packages export) and get **one QR per payment**, with a list to step through. See [Bank XML files](#bank-xml-files-pain001).
 - **Two output formats, one toggle:** **SEPA · EPC** for foreign apps, or **UPN · Slovenija** to pay the very same order from **NLB Klik**, **mBills**, **SKB** or any Slovenian bank app. See [UPN QR output](#upn-qr-output-for-slovenian-banks).
-- Handles Slovenian characters (č/š/ž) correctly (UPN QR is ISO-8859-2; XML files are decoded per their own declared encoding).
-- Editable fields — fix the amount on open-amount bills, tweak the reference — the QR updates live.
+- Handles Slovenian and Croatian characters (č/ć/š/ž/đ) correctly — both standards are ISO-8859-2; XML files are decoded per their own declared encoding.
+- Editable fields — fix the amount on open-amount bills, tweak the reference — the QR updates live. Field labels follow the bill in your hand (*sklic* / *namen* vs *poziv na broj* / *opis plaćanja*).
 - IBAN checksum + basic validation, with plain-language warnings.
 
 ## Privacy & security
 
 This app is designed so payment data physically cannot leave your device:
 
-- **No network egress.** A strict `Content-Security-Policy` sets `connect-src 'none'`, blocking `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource` and `sendBeacon`. Everything else is locked to `'self'`; there are no analytics, trackers, external scripts, fonts, or CDNs at runtime (the two QR libraries are vendored locally).
-- **On-device processing.** Camera / screen-capture / image frames are decoded in-page with `jsQR`; the SEPA QR is generated in-page with `qrcode-generator`. Nothing is uploaded.
+- **No network egress.** A strict `Content-Security-Policy` sets `connect-src 'none'`, blocking `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource` and `sendBeacon`. Everything else is locked to `'self'`; there are no analytics, trackers, external scripts, fonts, or CDNs at runtime (all three barcode libraries are vendored locally).
+- **On-device processing.** Camera / screen-capture / image frames are decoded in-page — QR with `jsQR`, PDF417 with ZXing — and the SEPA QR is generated in-page with `qrcode-generator`. Nothing is uploaded.
 - **No inline code.** `script-src 'self'` and `style-src 'self'` (no `unsafe-inline`) shrink the XSS surface; all user-derived text is HTML-escaped before display.
 - **Streams released immediately.** Camera and screen-capture `MediaStream`s are stopped the instant a code is found, the view is cancelled, or the tab is hidden — the camera/recording indicator never lingers.
 
 For an even stronger guarantee when self-hosting, add these response headers (CSP `frame-ancestors` and friends can't be set from a `<meta>` tag):
 `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy: geolocation=(), microphone=()`.
 
-> **Screen capture** uses the browser's `getDisplayMedia` picker (desktop + Android Chrome; not iOS Safari). The button only appears where it's supported. Handy when the UPN QR is a PDF/e-bill on the same device's screen.
+> **Screen capture** uses the browser's `getDisplayMedia` picker (desktop + Android Chrome; not iOS Safari). The button only appears where it's supported. Handy when the bill is a PDF/e-bill open on the same device's screen — it reads the Croatian HUB-3A barcode there too.
 
 ## App compatibility (important, verified July 2026)
 
@@ -38,9 +45,45 @@ For an even stronger guarantee when self-hosting, add these response headers (CS
 | **Wise, bunq**, and most EU banking apps | ✅ Standard EPC/GiroCode support |
 | **Revolut** | ⚠️ **Not guaranteed.** Revolut's documented QR-bill scan is the *Swiss* QR-bill; general EPC scan-to-SEPA varies by app version/region. Try it — if it won't scan, use **Copy details** and paste into a manual transfer. |
 
-> **The Slovenian reference (sklic)** — e.g. `SI12 1234…` — is a national format, **not** an ISO-11649 RF reference, so it can't ride in SEPA's structured-reference field. It's placed in the free-text remittance instead (where the payee's bank reads it). This is the standard, correct workaround. RF references pass through the same way.
+> **National references** — the Slovenian *sklic* (`SI12 1234…`) and the Croatian *model + poziv na broj* (`HR04 276805780`) — are national formats, **not** ISO-11649 RF references, so neither can ride in SEPA's structured-reference field. They're placed in the free-text remittance instead (where the payee's bank reads them). This is the standard, correct workaround. RF references pass through the same way.
 
 Always double-check the recipient, IBAN and amount in your bank app before confirming.
+
+## Croatian HUB-3A slips (PDF417)
+
+A Croatian bill's payment slip (*nalog za nacionalna plaćanja*, form **HUB-3A**) carries a **PDF417 barcode**, not a QR — that's the bit most converters get wrong. Point the camera at it, upload a photo, paste a screenshot or drop the page image in: the app tries QR first and falls back to PDF417.
+
+What the barcode encodes is a plain 14-field, LF-separated text record, read by `hub3.js`:
+
+| # | Field | Max | Maps to |
+|---|---|---|---|
+| 1 | `HRVHUB30` | 8 | header — how the app recognises the format |
+| 2 | Currency | 3 | `EUR` (pre-2023 slips say `HRK`) |
+| 3 | Amount | 15 | cents (lipa), zero-padded → EPC amount |
+| 4–6 | Payer name / address / city | 30/27/27 | carried for the UPN output |
+| 7–9 | Recipient name / address / city | 25/25/27 | EPC beneficiary |
+| 10 | Recipient IBAN | 21 | EPC IBAN (checksum-verified) |
+| 11 | Model | 4 | `HRxx`, joined with… |
+| 12 | Poziv na broj | 22 | …the reference → free-text remittance |
+| 13 | Šifra namjene | 4 | SEPA purpose code, e.g. `OTLC` → EPC purpose |
+| 14 | Opis plaćanja | 35 | description → free-text remittance |
+
+Details worth knowing:
+
+- **Model 99** is Croatia's "no model" — a bare `HR99` with no digits produces no reference at all, rather than a meaningless `HR99` in the remittance line.
+- **Kuna slips are not converted.** A pre-euro `HRK` slip renders, but its amount is deliberately dropped from the QR and flagged in red — silently treating kuna as euros would be a wrong payment, and applying the 7.53450 fixed rate isn't this tool's call.
+- **Tilt tolerance.** ZXing's PDF417 detector scans rows straight across the image, so a photo held even ~5° off level hides the barcode from it entirely. For still images the app retries at ±6° and ±12°, which covers a hand-held shot up to roughly 14° off level. Measured behaviour on a real A1 Hrvatska bill:
+
+  | Input | Result |
+  |---|---|
+  | Page screenshot, 1169–2532 px tall | ✅ decodes |
+  | JPEG down to quality 40 | ✅ decodes |
+  | Camera framed on the slip, blurred up to ~2 px | ✅ decodes |
+  | Camera framed on the slip, tilted 5–10° | ✅ via the rotation retries |
+  | Photo of a **whole A4 page** with blur | ❌ the bars land under 1 px — fill the frame with the slip |
+
+- The **live camera** runs its PDF417 pass at a slower cadence than the QR pass (roughly twice a second, on a larger frame) because it costs an order of magnitude more per frame; it doesn't do rotation retries — just hold the slip level.
+- Croatian slips also flow into the **UPN · Slovenija** output, minus one thing: the UPN form's *sklic* field only accepts `SIxx` and `RF` references, so a `HRxx` reference is moved into the purpose line and **the UI says so** rather than emitting a UPN QR a Slovenian bank app would reject.
 
 ## Bank XML files (pain.001)
 
@@ -109,32 +152,37 @@ Any of these serves over HTTPS, so the camera works on a phone. You can also **A
 ## How it works
 
 ```
-camera / photo / paste              bank XML file (drop or pick)
-        │                                    │  read as bytes → decoded per the
-        │  jsQR decodes the QR to bytes      │  <?xml encoding=…?> declaration
-        │  → decoded as ISO-8859-2 (UPN)     ▼
-        ▼                            parse pain.001 (xml.js) ── PmtInf → CdtTrfTxInf*
-   parse UPN (convert.js)                    │  one record per transaction,
-   ── 20 positional fields                   │  same field names as a parsed UPN
-        │                                    │
-        └────────────────┬───────────────────┘
-                         ▼
-              one payment record
-           (sklic and namen kept apart)
-                         │
-          ┌──────────────┴───────────────┐
-          ▼                              ▼
-  EPC payload (convert.js)      UPN QR record (upn.js)
-  BCD/002/UTF-8/SCT/…           20 LF fields + control sum
-  sklic+namen merged into       sklic → field 16, namen → field 13
-  one remittance line           ISO-8859-2, ≤ 411 chars
-  ≤ 331 bytes, ECC M            V15 (77x77) forced, ECC M, ECI 000004
-          │                              │
-          ▼                              ▼
-   N26 / Wise / bunq …          NLB Klik / mBills / SKB …
+camera / photo / screen / paste                    bank XML file (drop or pick)
+        │                                                   │  read as bytes → decoded
+        │  jsQR reads a QR ─┐    ┌─ ZXing reads a PDF417     │  per <?xml encoding=…?>
+        │                   ▼    ▼                           ▼
+        │            bytes → ISO-8859-2 text        parse pain.001 (xml.js)
+        │                        │                  ── PmtInf → CdtTrfTxInf*
+        │        ┌───────────────┴───────────────┐          │  one record per
+        ▼        ▼                               ▼          │  transaction, same
+   "UPNQR…"  parse UPN (convert.js)   "HRVHUB30…" parse      │  field names as a
+             ── 20 positional fields   HUB-3 (hub3.js)       │  parsed UPN QR
+                     │                 ── 14 LF fields       │
+                     └───────────┬───────────┴───────────────┘
+                                 ▼
+                      one payment record
+              (reference and purpose kept apart)
+                                 │
+                  ┌──────────────┴───────────────┐
+                  ▼                              ▼
+          EPC payload (convert.js)      UPN QR record (upn.js)
+          BCD/002/UTF-8/SCT/…           20 LF fields + control sum
+          reference+purpose merged      sklic → field 16, namen → field 13
+          into one remittance line      (a HRxx reference moves to the
+          ≤ 331 bytes, ECC M             purpose line — flagged in the UI)
+                  │                     ISO-8859-2, ≤ 411 chars
+                  ▼                     V15 (77x77) forced, ECC M, ECI 000004
+       Revolut / N26 / Wise / bunq …                │
+                                                    ▼
+                                        NLB Klik / mBills / SKB …
 ```
 
-`xml.js` deliberately emits records shaped like a parsed UPN QR (`recipientName`, `recipientIban`, `amountCents`, `purposeCode`, …), so the EPC builder, the validation and the whole result view are shared between both input paths rather than duplicated.
+`hub3.js` and `xml.js` both deliberately emit records shaped like a parsed UPN QR (`recipientName`, `recipientIban`, `amountCents`, `purposeCode`, …), so the EPC builder, the validation and the whole result view are shared across all three input paths rather than duplicated.
 
 ## Files
 
@@ -142,13 +190,15 @@ camera / photo / paste              bank XML file (drop or pick)
 |---|---|
 | `index.html` | Markup + layout, CSP, social/OpenGraph tags |
 | `styles.css` | Mobile-first styles, light/dark |
-| `app.js` | Camera / screen / photo / paste / XML input, payment list, live QR rendering, UI |
+| `app.js` | Camera / screen / photo / paste / XML input, QR+PDF417 scanning, payment list, live QR rendering, UI |
 | `convert.js` | Pure UPN→EPC logic (no DOM) — the tested core |
+| `hub3.js` | Pure Croatian HUB-3 reader (no DOM) — the 14-field HRVHUB30 record |
 | `xml.js` | Pure pain.001 (SEPA XML) reader (no DOM) — its own minimal XML parser |
 | `upn.js` | Pure UPN QR builder (no DOM) — ZBS record format + ISO-8859-2 encoder |
 | `sw.js` | Service worker — offline capability (network-first shell) |
 | `test.js` | Node unit + round-trip tests: `node test.js` |
 | `vendor/jsQR.js` | QR **decoding** (vendored) |
+| `vendor/zxing.min.js` | PDF417 **decoding** for Croatian slips (vendored) |
 | `vendor/qrcode-generator.js` | QR **generation** (vendored) |
 | `manifest.webmanifest` | PWA / Add-to-Home-Screen |
 | `og.png` | 1200×630 social share image |
@@ -156,12 +206,25 @@ camera / photo / paste              bank XML file (drop or pick)
 
 ### Third-party libraries (vendored, pinned)
 
-Both QR libraries are checked into `vendor/` (no runtime CDN, no npm install needed) and pinned to long-stable, years-old releases:
+All three barcode libraries are checked into `vendor/` (no runtime CDN, no npm install needed) and pinned to specific published releases:
 
 | Library | Version | Published | License | Modified |
 |---|---|---|---|---|
 | [jsQR](https://github.com/cozmo/jsQR) | 1.4.0 | 2021-04-24 | Apache-2.0 | no — upstream, byte-identical |
 | [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) | 1.4.4 | 2019-09-18 | MIT | **yes** — see below |
+| [@zxing/library](https://github.com/zxing-js/library) | 0.23.0 | 2026-04-29 | MIT | no — upstream `umd/index.min.js`, byte-identical |
+
+`vendor/zxing.min.js` is the published UMD build, copied verbatim:
+
+```bash
+npm pack @zxing/library@0.23.0            # sha1 cc1a341f064b36fc24631cc13797bcd329e36ca7 (matches the registry)
+tar xzf zxing-library-0.23.0.tgz package/umd/index.min.js
+cp package/umd/index.min.js vendor/zxing.min.js
+shasum -a 256 vendor/zxing.min.js
+# 3ede94153fb0c5b67a12d7adff6decd827c2b22714fdc6faecf27a8f20937ea6
+```
+
+It's the whole ZXing library (354 KB, ~106 KB gzipped) rather than a tree-shaken PDF417-only bundle — that keeps the repo build-step-free and the vendored file byte-verifiable against npm, which matters more here than the ~150 KB a bundler would save. Only `PDF417Reader`, `RGBLuminanceSource`, `HybridBinarizer` and `BinaryBitmap` are used; `test.js` asserts those exist so a truncated or wrong-build copy fails the suite instead of silently failing to scan.
 
 #### Local patch: ECI support
 
@@ -196,8 +259,10 @@ To refresh `og.png` after editing `og-template.html`:
 ## Tests
 
 ```bash
-node test.js      # 167 assertions across three pure modules:
+node test.js      # 220 assertions across four pure modules:
                   #  convert.js — UPN parsing, amounts, references, EPC mapping, byte cap
+                  #  hub3.js    — HRVHUB30 layout against a real A1 Hrvatska payload,
+                  #               model/poziv-na-broj joining, CRLF records, HRK refusal
                   #  xml.js     — pain.001 (namespaces, CDATA, entities, exact cent
                   #               arithmetic, non-EUR handling, malformed-input rejection)
                   #  upn.js     — ZBS record layout, control sum, field limits, Latin-2
@@ -205,6 +270,8 @@ node test.js      # 167 assertions across three pure modules:
 ```
 
 The browser pipeline is also round-trip verified: a UPN QR is encoded, decoded with jsQR, converted, re-rendered as an EPC QR, and decoded again — confirming the output is scannable and carries the correct data.
+
+The Croatian path was verified end-to-end against a real bill: the PDF417 on an A1 Hrvatska invoice was decoded with the vendored ZXing build, and its payload is checked into `test.js` as the reference case. The image → PDF417 → HUB-3 → EPC chain was then exercised in a browser under the production CSP, including a tilted, blurred, JPEG-compressed photo recovered by the rotation retries.
 
 ## Disclaimer
 

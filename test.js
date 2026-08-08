@@ -54,10 +54,13 @@ ok(!A.isValidIban('SI56263300012039087'), 'tampered SI IBAN fails checksum');
 ok(A.isValidIban('DE89370400440532013000'), 'valid DE IBAN passes checksum');
 
 // --- reference formatting ---
-eq(A.formatSiReference('SI121234567890'), 'SI12 1234567890', 'SI ref gets a space after model');
-eq(A.formatSiReference('SI99'), '', 'SI99 with no digits -> empty');
-eq(A.formatSiReference('SI00'), '', 'SI00 with no digits -> empty');
-eq(A.formatSiReference(''), '', 'empty ref -> empty');
+eq(A.formatReference('SI121234567890'), 'SI12 1234567890', 'SI ref gets a space after model');
+eq(A.formatReference('SI99'), '', 'SI99 with no digits -> empty');
+eq(A.formatReference('SI00'), '', 'SI00 with no digits -> empty');
+eq(A.formatReference(''), '', 'empty ref -> empty');
+eq(A.formatReference('HR04276805780'), 'HR04 276805780', 'HR ref gets a space after model');
+eq(A.formatReference('HR99'), '', 'HR99 with no digits -> empty');
+eq(A.formatReference('RF18539007547034'), 'RF18539007547034', 'RF ref passes through untouched');
 
 // --- amount formatting ---
 eq(A.formatEpcAmount(12345), 'EUR123.45', 'amount -> EUR123.45');
@@ -136,6 +139,89 @@ eq(decoded, 'JOŽE ČŠŽ', 'ISO-8859-2 round-trips Slovenian chars');
 let utf8Fatal = false;
 try { new TextDecoder('utf-8', {fatal:true}).decode(bytes); } catch(e){ utf8Fatal = true; }
 ok(utf8Fatal, 'Latin-2 Slovenian bytes are rejected by strict UTF-8 (heuristic works)');
+
+// =====================================================================
+// hub3.js — Croatian HUB-3 / HUB-3A payment slips
+// =====================================================================
+const HR = require('./hub3.js');
+
+// Verbatim payload decoded out of the PDF417 barcode on a real A1 Hrvatska
+// bill (July 2026) — the reference case this support was built against. Note
+// the trailing LF and the trailing space on the payer name: both are what the
+// issuer actually emits, so the parser has to cope with them.
+const sampleHub3 =
+  'HRVHUB30\nEUR\n000000000002788\nSebastjan Zic \nPaska 1\n51500 Punat\n' +
+  'A1 Hrvatska d.o.o.\nVrtni put 1\n10000 Zagreb\nHR4623900011100337943\n' +
+  'HR04\n276805780\nOTLC\nPlacanje racuna za A1 usluge\n';
+
+const h = HR.parseHub3(sampleHub3);
+eq(h.source, 'hub3', 'parsed record is tagged as HUB-3');
+eq(h.currency, 'EUR', 'currency');
+eq(h.amountCents, 2788, 'amount 27.88 EUR -> 2788 cents');
+eq(h.payerName, 'Sebastjan Zic', 'payer name (trailing space trimmed)');
+eq(h.payerStreet, 'Paska 1', 'payer street');
+eq(h.payerCity, '51500 Punat', 'payer city');
+eq(h.recipientName, 'A1 Hrvatska d.o.o.', 'recipient name');
+eq(h.recipientStreet, 'Vrtni put 1', 'recipient street');
+eq(h.recipientCity, '10000 Zagreb', 'recipient city');
+eq(h.recipientIban, 'HR4623900011100337943', 'recipient IBAN');
+eq(h.recipientReference, 'HR04 276805780', 'model + poziv na broj joined for display');
+eq(h.purposeCode, 'OTLC', 'purpose code (šifra namjene)');
+eq(h.purposeText, 'Placanje racuna za A1 usluge', 'description (opis plaćanja)');
+ok(A.isValidIban(h.recipientIban), 'A1 Hrvatska IBAN passes the mod-97 checksum');
+eq(h.errors, [], 'a well-formed EUR slip has no errors');
+
+// --- the whole point: that slip becomes a SEPA QR Revolut can scan ---
+const hrEpc = A.buildEpcPayload({
+  name: h.recipientName, iban: h.recipientIban, bic: '',
+  amountCents: h.amountCents, purposeCode: h.purposeCode,
+  remittance: A.buildRemittance(h)
+}).split('\n');
+eq(hrEpc[0], 'BCD', 'HR -> EPC service tag');
+eq(hrEpc[5], 'A1 Hrvatska d.o.o.', 'HR -> EPC beneficiary name');
+eq(hrEpc[6], 'HR4623900011100337943', 'HR -> EPC IBAN');
+eq(hrEpc[7], 'EUR27.88', 'HR -> EPC amount');
+eq(hrEpc[8], 'OTLC', 'HR -> EPC purpose code');
+eq(hrEpc[9], '', 'HR -> EPC structured remittance empty (HRxx is not an RF reference)');
+eq(hrEpc[10], 'HR04 276805780 Placanje racuna za A1 usluge',
+   'HR -> EPC remittance = poziv na broj + description');
+eq(A.validate(h).errors, [], 'parsed HR slip is payable');
+
+// --- CRLF line endings (some issuers emit them) ---
+const crlf = HR.parseHub3(sampleHub3.replace(/\n/g, '\r\n'));
+eq(crlf.recipientIban, 'HR4623900011100337943', 'CRLF record parses identically');
+eq(crlf.amountCents, 2788, 'CRLF record amount parses identically');
+
+// --- amount field is 15 digits of cents ---
+eq(HR.parseHub3AmountCents('000000000002788'), 2788, '15-digit padded amount');
+eq(HR.parseHub3AmountCents('000000000000000'), 0, 'all-zero amount -> 0 (open amount)');
+eq(HR.parseHub3AmountCents(''), null, 'empty amount -> null');
+eq(HR.parseHub3AmountCents('999999999999999'), null, 'above the EPC ceiling -> null, not a wrong number');
+const hOpen = HR.parseHub3(sampleHub3.replace('000000000002788', '000000000000000'));
+eq(A.formatEpcAmount(hOpen.amountCents), '', 'open amount -> EPC amount line empty');
+ok(A.validate(hOpen).warnings.length >= 1, 'open amount warns the user to type it in');
+
+// --- model / poziv na broj joining ---
+eq(HR.formatHrReference('HR04', '276805780'), 'HR04 276805780', 'model + reference');
+eq(HR.formatHrReference('HR99', ''), '', 'model 99 with no digits -> no reference');
+eq(HR.formatHrReference('HR99', '12345'), '12345', 'model 99 -> digits stand alone');
+eq(HR.formatHrReference('', '12345'), '12345', 'no model -> digits stand alone');
+eq(HR.formatHrReference('HR01', ''), '', 'model but no digits -> no reference');
+const hNoRef = HR.parseHub3(sampleHub3.replace('HR04\n276805780', 'HR99\n'));
+eq(A.buildRemittance(hNoRef), 'Placanje racuna za A1 usluge', 'no reference -> remittance is the description alone');
+
+// --- pre-euro HRK slips must not be silently converted ---
+const hrk = HR.parseHub3(sampleHub3.replace('EUR', 'HRK'));
+eq(hrk.amountCents, null, 'HRK amount is dropped, never converted to euros');
+ok(hrk.errors.length === 1 && /HRK/.test(hrk.errors[0]), 'HRK slip explains why the amount is missing');
+
+// --- routing between the two standards ---
+ok(HR.looksLikeHub3(sampleHub3), 'HUB-3 payload is recognised');
+ok(!HR.looksLikeHub3(sampleUpn), 'a UPN QR is not mistaken for HUB-3');
+ok(!HR.looksLikeHub3('http://example.com/pay'), 'a URL is not mistaken for HUB-3');
+let threwHub3 = false;
+try { HR.parseHub3(sampleUpn); } catch (e) { threwHub3 = (e.code === 'NOT_HUB3'); }
+ok(threwHub3, 'non-HUB-3 input throws NOT_HUB3');
 
 // =====================================================================
 // xml.js — ISO 20022 pain.001 (SEPA credit transfer) file parsing
@@ -411,6 +497,17 @@ eq(reUpn.fields[14], 'SI56263300012039086', 'scanned UPN -> UPN recipient IBAN')
 eq(reUpn.fields[15], 'SI121234567890', 'scanned UPN -> sklic preserved');
 eq(reUpn.fields[16], 'ELEKTRO LJUBLJANA D.D.', 'scanned UPN -> recipient name preserved');
 eq(reUpn.fields[8], '00000012345', 'scanned UPN -> amount preserved');
+
+// --- the vendored PDF417 reader exposes everything app.js reaches for ---
+// A truncated or wrong-build vendor/zxing.min.js would otherwise only show up
+// as "no code found" the first time somebody scans a Croatian slip.
+const ZXing = require('./vendor/zxing.min.js');
+['PDF417Reader', 'RGBLuminanceSource', 'HybridBinarizer', 'BinaryBitmap'].forEach(n => {
+  ok(typeof ZXing[n] === 'function', 'vendored ZXing exposes ' + n);
+});
+ok(ZXing.DecodeHintType && ZXing.DecodeHintType.TRY_HARDER != null, 'ZXing exposes DecodeHintType.TRY_HARDER');
+ok(ZXing.BarcodeFormat && ZXing.BarcodeFormat.PDF_417 != null, 'ZXing exposes BarcodeFormat.PDF_417');
+ok(typeof new ZXing.PDF417Reader().decode === 'function', 'PDF417Reader instances can decode');
 
 // --- end-to-end: encode as a real QR and decode it back ---
 // Proves the ECI patch to vendor/qrcode-generator.js emits a conformant symbol.

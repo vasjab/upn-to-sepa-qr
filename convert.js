@@ -86,17 +86,17 @@
     return cents;
   }
 
-  // Format a Slovenian reference (sklic) for human-readable remittance text.
-  // Input like "SI00123456789" -> "SI00 123456789". "SI99"/empty -> "".
-  function formatSiReference(raw) {
+  // Format a payment reference for human-readable remittance text.
+  // Slovenian sklic "SI00123456789" -> "SI00 123456789"; Croatian poziv na broj
+  // "HR04276805780" -> "HR04 276805780". A bare model with no digits ("SI99",
+  // "HR99") carries no reference at all, so it becomes "".
+  function formatReference(raw) {
     var r = sanitize(raw).replace(/\s+/g, '').toUpperCase();
     if (!r) return '';
-    var m = r.match(/^SI(\d{2})(.*)$/);
-    if (!m) return r; // Unknown shape — pass through untouched.
-    var model = m[1];
-    var rest = m[2];
-    if (!rest) return ''; // Bare "SIxx" with no digits carries no reference.
-    return 'SI' + model + ' ' + rest;
+    var m = r.match(/^(SI|HR)(\d{2})(.*)$/);
+    if (!m) return r; // RF references and free text — pass through untouched.
+    if (!m[3]) return '';
+    return m[1] + m[2] + ' ' + m[3];
   }
 
   var UPN_FIELDS = [
@@ -146,11 +146,12 @@
   // ---- EPC QR building -----------------------------------------------------
 
   // Compose the remittance/purpose text a foreign SEPA transfer should carry.
-  // SI references are NOT ISO-11649 (RF) references, so we cannot put them in
-  // the EPC *structured* field — they go into the unstructured remittance text,
-  // which is exactly where a Slovenian payee reads/reconciles them from.
+  // Neither Slovenian (SIxx) nor Croatian (HRxx) references are ISO-11649 (RF)
+  // references, so we cannot put them in the EPC *structured* field — they go
+  // into the unstructured remittance text, which is exactly where the payee
+  // reads and reconciles them from.
   function buildRemittance(parsed) {
-    var ref = formatSiReference(parsed.recipientReference);
+    var ref = formatReference(parsed.recipientReference);
     var parts = [];
     if (ref) parts.push(ref);
     if (parsed.purposeText) parts.push(sanitize(parsed.purposeText));
@@ -240,7 +241,7 @@
   return {
     parseUpnQr: parseUpnQr,
     parseUpnAmountCents: parseUpnAmountCents,
-    formatSiReference: formatSiReference,
+    formatReference: formatReference,
     buildRemittance: buildRemittance,
     formatEpcAmount: formatEpcAmount,
     buildEpcPayload: buildEpcPayload,

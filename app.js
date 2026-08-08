@@ -1,11 +1,12 @@
-/* app.js — UI glue for the UPN → SEPA (EPC) QR converter.
-   Depends on globals: jsQR, qrcode (qrcode-generator), UPN2EPC (convert.js),
-   SEPAXML (xml.js). */
+/* app.js — UI glue for the UPN / HUB-3 → SEPA (EPC) QR converter.
+   Depends on globals: jsQR, ZXing (PDF417), qrcode (qrcode-generator),
+   UPN2EPC (convert.js), SEPAXML (xml.js), UPNQR (upn.js), HUB3 (hub3.js). */
 (function () {
   'use strict';
   var A = window.UPN2EPC;
   var X = window.SEPAXML;
   var U = window.UPNQR;
+  var H = window.HUB3;
 
   var el = function (id) { return document.getElementById(id); };
   var inputCard = el('input-card');
@@ -35,6 +36,7 @@
   var cameraStarting = false;// guards the async getUserMedia window (double-tap)
   var screenTimer = null;    // screen-capture poll timer
   var lastCamScan = 0;       // throttle timestamp for the camera loop
+  var lastBarScan = 0;       // separate, slower throttle for the PDF417 pass
   var parsed = null;         // payment currently shown (parsed UPN, or an XML payment)
   var purposeCode = '';      // carried through from the UPN/XML, not user-edited
   var payments = [];         // payments read from an XML file (empty = single-QR mode)
@@ -43,13 +45,14 @@
   var xmlFileName = '';      // name of the loaded XML file, for the list header
   var qrFormat = 'epc';      // 'epc' (foreign SEPA apps) | 'upn' (Slovenian apps)
   var lastUpn = null;        // last built UPN record, for the clipped-field notice
+  var upnRefMoved = '';      // reference the UPN form couldn't carry in its sklic field
 
-  // ---- QR text decoding (encoding-aware) ----------------------------------
-  // The ZBS UPN QR standard mandates ISO-8859-2 (Latin-2), so we re-decode jsQR's
-  // raw bytes as Latin-2 rather than trusting its UTF-8 guess (which mangles
-  // č/š/ž). Payment-critical fields (IBAN, amount, reference, purpose code) are
-  // all ASCII, so the encoding choice only ever affects display text — never the
-  // correctness of the payment itself.
+  // ---- 2D code text decoding (encoding-aware) ------------------------------
+  // Both standards mandate ISO-8859-2 (Latin-2): the ZBS UPN QR and the Croatian
+  // HUB-3 barcode alike. So we re-decode the raw bytes as Latin-2 rather than
+  // trusting a UTF-8 guess (which mangles č/š/ž). Payment-critical fields (IBAN,
+  // amount, reference, purpose code) are all ASCII, so the encoding choice only
+  // ever affects display text — never the correctness of the payment itself.
   function decodeQrText(result) {
     try {
       var arr = result.binaryData;
@@ -60,8 +63,27 @@
     return result.data || '';
   }
 
-  function looksLikeUpn(text) {
-    return String(text || '').trim().toUpperCase().indexOf('UPNQR') === 0;
+  // ZXing hands PDF417 content back as a JS string, decoding byte-compaction
+  // bytes 1:1 into U+0080–U+00FF (i.e. as Latin-1). HUB-3 is Latin-2, so those
+  // same bytes get re-read through the right table — the PDF417 counterpart of
+  // decodeQrText() above. Pure-ASCII content (the common case, since HUB-3
+  // generators tend to strip diacritics) passes through untouched.
+  function relatin(s) {
+    s = String(s == null ? '' : s);
+    if (!/[\u0080-\u00ff]/.test(s)) return s;
+    for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0xff) return s; // not raw bytes
+    try {
+      var bytes = new Uint8Array(s.length);
+      for (var k = 0; k < s.length; k++) bytes[k] = s.charCodeAt(k);
+      return new TextDecoder('iso-8859-2').decode(bytes);
+    } catch (e) { return s; }
+  }
+
+  // Is this the text of a payment code we can act on — a Slovenian UPN QR or a
+  // Croatian HUB-3 slip?
+  function looksLikePayment(text) {
+    var s = String(text || '').trim().toUpperCase();
+    return s.indexOf('UPNQR') === 0 || s.indexOf(H.HEADER) === 0;
   }
 
   // ---- amount helpers ------------------------------------------------------
@@ -95,10 +117,12 @@
     fName.value = upn.recipientName || '';
     fIban.value = A.normalizeIban(upn.recipientIban) || '';
     fAmount.value = centsToEuros(upn.amountCents);
-    // Reference and purpose stay separate: a scanned UPN QR and an XML payment
-    // both carry them as distinct fields, and the UPN QR needs them that way.
-    fRef.value = A.formatSiReference(upn.recipientReference) || '';
+    // Reference and purpose stay separate: a scanned UPN QR, a Croatian HUB-3
+    // slip and an XML payment all carry them as distinct fields, and the UPN QR
+    // needs them that way.
+    fRef.value = A.formatReference(upn.recipientReference) || '';
     fPurpose.value = (upn.purposeText || '').trim();
+    setLocaleLabels(upn);
 
     clearInputError();
     inputCard.classList.add('hidden');
@@ -118,6 +142,14 @@
     try { if (navigator.vibrate) navigator.vibrate(28); } catch (e) { /* no-op */ }
   }
 
+  // The two countries call the same two fields different things. Label them the
+  // way the bill in the user's hand does, so the fields are recognisable.
+  function setLocaleLabels(p) {
+    var hr = !!(p && p.source === 'hub3');
+    el('ref-alt').textContent = hr ? 'poziv na broj' : 'sklic';
+    el('purpose-alt').textContent = hr ? 'opis plaćanja' : 'namen';
+  }
+
   // Rebuild the payload + QR in the selected format from the (possibly edited)
   // form fields.
   function regenerate() {
@@ -135,7 +167,19 @@
 
     var payload;
     lastUpn = null;
+    upnRefMoved = '';
     if (qrFormat === 'upn') {
+      // The UPN form's sklic field only accepts Slovenian SIxx models and
+      // ISO-11649 RF references. A Croatian "HR04 276805780" put there would be
+      // rejected (or silently mis-filled) by a Slovenian bank app, so it moves
+      // into the purpose line instead — where it still reaches the payee.
+      var ref = fRef.value;
+      var upnRef = /^(SI|RF)/i.test(ref.replace(/\s+/g, '')) ? ref : '';
+      var upnNote = fPurpose.value;
+      if (ref.trim() && !upnRef) {
+        upnRefMoved = ref.trim();
+        upnNote = (upnRefMoved + ' ' + upnNote).trim();
+      }
       // UPN QR keeps sklic and namen in their own fields — no flattening.
       lastUpn = U.fromPayment({
         payerName: parsed && parsed.payerName,
@@ -143,10 +187,10 @@
         payerCity: parsed && parsed.payerCity,
         amountCents: cents,
         purposeCode: purposeCode,
-        purposeText: fPurpose.value,
+        purposeText: upnNote,
         dueDate: (parsed && (parsed.dueDate || parsed.executionDate)) || '',
         recipientIban: fIban.value,
-        recipientReference: fRef.value,
+        recipientReference: upnRef,
         recipientName: fName.value,
         recipientStreet: parsed && parsed.recipientStreet,
         recipientCity: parsed && parsed.recipientCity
@@ -208,6 +252,12 @@
       warnings = warnings.concat(
         'The UPN form is limited to 33 characters per name/address line and 42 for the ' +
         'purpose, so this was shortened: ' + lastUpn.clipped.join(', ') + '.');
+    }
+    // A Croatian poziv na broj has no valid slot in a Slovenian UPN form.
+    if (upnRefMoved) {
+      warnings = warnings.concat(
+        'The UPN form only accepts Slovenian SI references, so “' + upnRefMoved +
+        '” was moved into the purpose line instead of the sklic field.');
     }
     var html = '';
     errors.forEach(function (m) { html += '<div class="msg error">' + esc(m) + '</div>'; });
@@ -276,18 +326,24 @@
   }
 
   // ---- decoding entry points ----------------------------------------------
+  // One decoded string, two possible standards: a Slovenian UPN QR ("UPNQR…")
+  // or a Croatian HUB-3 slip ("HRVHUB30…"). Both parse into the same payment
+  // shape, so everything downstream is shared.
   function handleDecodedText(text) {
+    var payment;
     try {
-      var upn = A.parseUpnQr(text);
-      clearPayments(); // a scanned code stands alone, not part of a loaded file
-      showResult(upn);
+      payment = H.looksLikeHub3(text) ? H.parseHub3(text) : A.parseUpnQr(text);
     } catch (e) {
-      if (e && e.code === 'NOT_UPN') {
-        showInputError('That QR code isn\'t a Slovenian UPN payment code. Scan the QR printed on a UPN bill (položnica).');
+      if (e && (e.code === 'NOT_UPN' || e.code === 'NOT_HUB3')) {
+        showInputError('That code isn\'t a payment code. Scan the QR on a Slovenian UPN bill ' +
+          '(položnica) or the barcode on a Croatian HUB-3A slip (uplatnica).');
       } else {
-        showInputError('Could not read that QR code. Please try again.');
+        showInputError('Could not read that code. Please try again.');
       }
+      return;
     }
+    clearPayments(); // a scanned code stands alone, not part of a loaded file
+    showResult(payment);
   }
 
   // ---- XML payment files (ISO 20022 pain.001) ------------------------------
@@ -462,23 +518,79 @@
     if (e) e.remove();
   }
 
-  // Downscale a live video frame to <= maxDim and try to decode a QR from it.
-  // Bounds per-frame CPU/battery cost regardless of camera/screen resolution.
-  function decodeFrame(v, maxDim) {
-    var vw = v.videoWidth, vh = v.videoHeight;
-    if (!vw || !vh) return null;
-    var scale = Math.min(1, maxDim / Math.max(vw, vh));
-    var w = Math.max(1, Math.round(vw * scale)), h = Math.max(1, Math.round(vh * scale));
-    scanCanvas.width = w; scanCanvas.height = h;
+  // ---- 2D code scanning (QR + PDF417) --------------------------------------
+  // Slovenian bills carry a QR; Croatian HUB-3A slips carry a PDF417 barcode,
+  // which jsQR cannot see. ZXing reads PDF417 but costs an order of magnitude
+  // more per frame, so it only ever runs after the cheap QR pass came up empty.
+
+  // Draw a source (video or image) onto the offscreen canvas, downscaled so its
+  // longest side is <= maxDim, and hand back the pixels. Bounds per-frame
+  // CPU/battery cost regardless of camera/screen/photo resolution.
+  // `angleDeg`, when given, rotates the source about its centre onto a canvas
+  // grown to fit — see decodeImageFile() for why that is worth doing.
+  function grabPixels(src, srcW, srcH, maxDim, angleDeg) {
+    if (!srcW || !srcH) return null;
+    var scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    var w = Math.max(1, Math.round(srcW * scale)), h = Math.max(1, Math.round(srcH * scale));
+    var rad = (angleDeg || 0) * Math.PI / 180;
+    var cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
+    var cw = Math.max(1, Math.ceil(w * cos + h * sin));
+    var ch = Math.max(1, Math.ceil(w * sin + h * cos));
+    // Setting width/height resets the context, so size the canvas first.
+    scanCanvas.width = cw; scanCanvas.height = ch;
     var ctx = scanCanvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(v, 0, 0, w, h);
-    return jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'attemptBoth' });
+    if (!rad) {
+      ctx.drawImage(src, 0, 0, w, h);
+    } else {
+      // White, not transparent-black: the corners exposed by the rotation must
+      // read as quiet zone, not as ink.
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.translate(cw / 2, ch / 2);
+      ctx.rotate(rad);
+      ctx.drawImage(src, -w / 2, -h / 2, w, h);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+    return ctx.getImageData(0, 0, cw, ch);
+  }
+
+  function qrTextFrom(px) {
+    var r = jsQR(px.data, px.width, px.height, { inversionAttempts: 'attemptBoth' });
+    return r ? decodeQrText(r) : '';
+  }
+
+  var zxReader = null, zxHints = null;
+  function pdf417TextFrom(px) {
+    if (!window.ZXing) return ''; // vendor script missing — QR still works
+    try {
+      if (!zxReader) {
+        zxReader = new ZXing.PDF417Reader();
+        zxHints = new Map();
+        zxHints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.PDF_417]);
+        zxHints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      }
+      // ZXing wants packed ARGB, one int per pixel, not the RGBA byte quads
+      // getImageData() produces.
+      var d = px.data, n = px.width * px.height;
+      var argb = new Int32Array(n);
+      for (var i = 0, j = 0; i < n; i++, j += 4) {
+        argb[i] = (255 << 24) | (d[j] << 16) | (d[j + 1] << 8) | d[j + 2];
+      }
+      var src = new ZXing.RGBLuminanceSource(argb, px.width, px.height);
+      var res = zxReader.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(src)), zxHints);
+      return res ? relatin(res.getText()) : '';
+    } catch (e) {
+      return ''; // NotFoundException / FormatException — nothing readable here
+    } finally {
+      if (zxReader) { try { zxReader.reset(); } catch (e2) { /* no-op */ } }
+    }
   }
 
   // ---- camera --------------------------------------------------------------
   function startCamera() {
     if (scanning || cameraStarting) return; // re-entry guard (double-tap during async getUserMedia)
     clearInputError();
+    decodeToken++;                          // abandon any in-flight image decode
     stopScreenCapture();                    // mutually exclusive with screen capture
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showInputError('Camera not available in this browser. Use "Upload image" instead.');
@@ -529,10 +641,17 @@
     // Throttle to ~9 decodes/s — plenty for a static bill, far cheaper than 60fps.
     if (t - lastCamScan >= 110 && video.readyState === video.HAVE_ENOUGH_DATA) {
       lastCamScan = t;
-      var result = decodeFrame(video, 1024);
-      if (result) {
-        var text = decodeQrText(result);
-        if (looksLikeUpn(text)) { stopCamera(); handleDecodedText(text); return; }
+      // PDF417 is far heavier than QR, so it gets its own slower cadence — and a
+      // bigger frame, because a HUB-3A barcode's bars are thin.
+      var tryBar = (t - lastBarScan) >= 500;
+      var px = grabPixels(video, video.videoWidth, video.videoHeight, tryBar ? 1600 : 1024);
+      if (px) {
+        var text = qrTextFrom(px);
+        if (!looksLikePayment(text) && tryBar) {
+          lastBarScan = t;
+          text = pdf417TextFrom(px) || text;
+        }
+        if (looksLikePayment(text)) { stopCamera(); handleDecodedText(text); return; }
       }
     }
     requestAnimationFrame(scanLoop);
@@ -554,16 +673,53 @@
   }
 
   // ---- image file decoding -------------------------------------------------
-  // Decode an already-loaded <img> at a given max dimension (downscaled if bigger).
-  function decodeImageAt(img, maxDim) {
+  // Screenshots and photos are large and often hold a smallish code, so each
+  // format gets a fast downscaled attempt and then a full-resolution one.
+  //
+  // Attempts are ordered cheapest-and-likeliest first:
+  //   1. QR at each size — the common case, and a Slovenian bill should never
+  //      pay the cost of Croatian support.
+  //   2. PDF417 at each size, straight on.
+  //   3. PDF417 at a few tilts. ZXing's PDF417 detector scans rows across the
+  //      image, so a photo held even ~5° off level hides the barcode from it
+  //      completely; straightening the picture brings it right back. Measured
+  //      tolerance is ~3° of residual tilt, so ±6/±12 covers a hand-held photo
+  //      up to ~14° off level.
+  //
+  // Each attempt can take a few hundred milliseconds and there is no worker to
+  // hide that in, so they run one per turn of the event loop — the page keeps
+  // painting instead of freezing on a miss.
+  var decodeToken = 0;
+  function decodeImageFile(img, done) {
     var iw = img.naturalWidth, ih = img.naturalHeight;
-    if (!iw || !ih) return null;
-    var scale = Math.min(1, maxDim / Math.max(iw, ih));
-    var w = Math.max(1, Math.round(iw * scale)), h = Math.max(1, Math.round(ih * scale));
-    scanCanvas.width = w; scanCanvas.height = h;
-    var ctx = scanCanvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(img, 0, 0, w, h);
-    return jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'attemptBoth' });
+    var maxSide = Math.max(iw, ih);
+    // 4000px is the ceiling — beyond it one frame costs more memory than a phone
+    // browser will reliably give us, and the extra detail buys nothing.
+    var qrSizes = maxSide > 2000 ? [2000, Math.min(maxSide, 4000)] : [maxSide];
+    // PDF417 gets a tighter ceiling: ZXing needs a second, full-size Int32Array
+    // copy of every pixel, so a 12MP photo would cost ~100 MB at 4000px.
+    var barTop = Math.min(maxSide, 2400);
+    var barSizes = barTop > 2000 ? [2000, barTop] : [barTop];
+
+    var attempts = [];
+    qrSizes.forEach(function (s) { attempts.push({ size: s, angle: 0, qr: true }); });
+    barSizes.forEach(function (s) { attempts.push({ size: s, angle: 0, qr: false }); });
+    [-6, 6, -12, 12].forEach(function (a) { attempts.push({ size: barTop, angle: a, qr: false }); });
+
+    var mine = ++decodeToken;
+    var other = ''; // a code we found but can't pay from — better than "nothing found"
+    var i = 0;
+
+    (function step() {
+      if (mine !== decodeToken) return; // superseded by a newer file
+      if (i >= attempts.length) { done(other); return; }
+      var a = attempts[i++];
+      var px = grabPixels(img, iw, ih, a.size, a.angle);
+      var text = px ? (a.qr ? qrTextFrom(px) : pdf417TextFrom(px)) : '';
+      if (text && looksLikePayment(text)) { done(text); return; }
+      if (text && !other) other = text;
+      setTimeout(step, 0);
+    })();
   }
 
   function handleFile(file) {
@@ -573,15 +729,16 @@
     var img = new Image();
     img.onload = function () {
       URL.revokeObjectURL(url);
-      // Phone screenshots are large and often have a smallish QR. Try a fast
-      // downscaled pass, then fall back to full resolution so a small code in a
-      // tall screenshot still decodes.
-      var result = decodeImageAt(img, 2000);
-      if (!result && Math.max(img.naturalWidth, img.naturalHeight) > 2000) {
-        result = decodeImageAt(img, Math.max(img.naturalWidth, img.naturalHeight));
-      }
-      if (result) { handleDecodedText(decodeQrText(result)); }
-      else { showInputError('No QR code found in that image. Make sure the whole QR is visible and not too small.'); }
+      setScreenStatus('Reading the code…');
+      decodeImageFile(img, function (text) {
+        setScreenStatus('');
+        if (text) { handleDecodedText(text); }
+        else {
+          showInputError('No payment code found in that image. Make sure the whole code — ' +
+            'the QR on a Slovenian bill, or the wide barcode on a Croatian HUB-3A slip — ' +
+            'is visible, level and not too small.');
+        }
+      });
     };
     img.onerror = function () { URL.revokeObjectURL(url); showInputError('Could not open that image file.'); };
     img.src = url;
@@ -604,6 +761,7 @@
 
   function startScreenCapture() {
     clearInputError();
+    decodeToken++; // abandon any in-flight image decode (it owns the status line)
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia || isMobileDevice()) {
       showInputError('Screen capture isn\'t available on phones. Screenshot the QR, then tap “Photo / screenshot”.');
       return;
@@ -621,21 +779,28 @@
         var v = document.createElement('video');
         v.srcObject = s; v.muted = true; v.setAttribute('playsinline', '');
         v.play().then(function () {
-          setScreenStatus('Looking for a QR code on your screen…');
+          setScreenStatus('Looking for a payment code on your screen…');
           var stopAt = nowMs() + 8000; // give up after ~8s, then release the stream
+          lastBarScan = 0;
           (function tick() {
             if (captureStream !== s) return; // superseded by a newer capture, or stopped
-            var result = decodeFrame(v, 1600);
-            if (result) {
-              var text = decodeQrText(result);
+            var t = nowMs();
+            var tryBar = (t - lastBarScan) >= 600; // PDF417 is heavy — slower cadence
+            var px = grabPixels(v, v.videoWidth, v.videoHeight, 1600);
+            var text = px ? qrTextFrom(px) : '';
+            if (px && !looksLikePayment(text) && tryBar) {
+              lastBarScan = t;
+              text = pdf417TextFrom(px) || text;
+            }
+            if (looksLikePayment(text)) { stopScreenCapture(); handleDecodedText(text); return; }
+            if (text) {
               stopScreenCapture();
-              if (looksLikeUpn(text)) { handleDecodedText(text); }
-              else { showInputError('Found a QR on screen, but it isn\'t a Slovenian UPN payment code.'); }
+              showInputError('Found a code on screen, but it isn\'t a UPN or HUB-3 payment code.');
               return;
             }
             if (nowMs() > stopAt) {
               stopScreenCapture();
-              showInputError('No QR code found on the shared screen. Make sure the UPN code is fully visible, then try again.');
+              showInputError('No payment code found on the shared screen. Make sure the whole code is visible, then try again.');
               return;
             }
             screenTimer = setTimeout(tick, 220); // ~5 scans/s, matches the 5fps source
@@ -736,6 +901,7 @@
 
   function reset() {
     parsed = null;
+    decodeToken++; // abandon any in-flight image decode
     clearPayments();
     stopCamera();
     stopScreenCapture();

@@ -12,13 +12,13 @@
  * Bump VERSION on each release to roll the cache; old caches are pruned on activate.
  * skipWaiting + clients.claim make a new worker take over immediately.
  */
-var VERSION = 'v11';
+var VERSION = 'v12';
 var CACHE = 'upn-sepa-' + VERSION;
 var CORE = [
   './', './index.html',
-  './styles.css?v=11', './convert.js?v=11', './xml.js?v=11',
-  './upn.js?v=11', './app.js?v=11',
-  './vendor/jsQR.js', './vendor/qrcode-generator.js',
+  './styles.css?v=12', './convert.js?v=12', './hub3.js?v=12', './xml.js?v=12',
+  './upn.js?v=12', './app.js?v=12',
+  './vendor/jsQR.js', './vendor/zxing.min.js', './vendor/qrcode-generator.js',
   './manifest.webmanifest', './og.png'
 ];
 
