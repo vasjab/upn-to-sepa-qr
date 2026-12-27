@@ -16,8 +16,9 @@ Why it's needed: both are **national** formats that foreign fintech apps cannot 
 It also goes the other way: give it a bank's **pain.001 XML** payment order and it emits a QR per payment, in **either** format — EPC for foreign apps, or **UPN QR** for Slovenian ones.
 
 - **100% client-side.** Your payment data never leaves the device — no server, no tracking, no build step.
-- Five ways to input: **scan with camera**, **capture screen**, **upload an image**, **paste a screenshot** (⌘V / Ctrl V), or **upload a bank XML file** — plus a raw-text fallback. Every image path reads **both** QR and PDF417.
+- Six ways to input: **scan with camera**, **capture screen**, **upload an image**, **upload a PDF bill**, **paste a screenshot** (⌘V / Ctrl V), or **upload a bank XML file** — plus a raw-text fallback. Every image path reads **both** QR and PDF417.
 - **Batch mode:** feed it a SEPA payment order (ISO 20022 **pain.001** XML, the file e-banking and accounting packages export) and get **one QR per payment**, with a list to step through. See [Bank XML files](#bank-xml-files-pain001).
+- **PDF bills:** every page (up to 50) is checked for a payment code; several bills in one PDF become a list. One code is read per page. Password-protected PDFs aren't supported.
 - **Two output formats, one toggle:** **SEPA · EPC** for foreign apps, or **UPN · Slovenija** to pay the very same order from **NLB Klik**, **mBills**, **SKB** or any Slovenian bank app. See [UPN QR output](#upn-qr-output-for-slovenian-banks).
 - Handles Slovenian and Croatian characters (č/ć/š/ž/đ) correctly — both standards are ISO-8859-2; XML files are decoded per their own declared encoding.
 - Editable fields — fix the amount on open-amount bills, tweak the reference — the QR updates live. Field labels follow the bill in your hand (*sklic* / *namen* vs *poziv na broj* / *opis plaćanja*).
@@ -27,7 +28,8 @@ It also goes the other way: give it a bank's **pain.001 XML** payment order and 
 
 This app is designed so payment data physically cannot leave your device:
 
-- **No network egress.** A strict `Content-Security-Policy` sets `connect-src 'none'`, blocking `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource` and `sendBeacon`. Everything else is locked to `'self'`; there are no analytics, trackers, external scripts, fonts, or CDNs at runtime (all three barcode libraries are vendored locally).
+- **No network egress.** A strict `Content-Security-Policy` sets `connect-src 'none'`, blocking `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource` and `sendBeacon`. Everything else is locked to `'self'`; there are no analytics, trackers, external scripts, fonts, or CDNs at runtime (all libraries are vendored locally).
+- **PDFs are read under the same CSP.** pdf.js normally runs in a worker, which would not inherit the page's `<meta>` CSP — so it runs on the main thread instead, where `connect-src 'none'` applies.
 - **On-device processing.** Camera / screen-capture / image frames are decoded in-page — QR with `jsQR`, PDF417 with ZXing — and the SEPA QR is generated in-page with `qrcode-generator`. Nothing is uploaded.
 - **No inline code.** `script-src 'self'` and `style-src 'self'` (no `unsafe-inline`) shrink the XSS surface; all user-derived text is HTML-escaped before display.
 - **Streams released immediately.** Camera and screen-capture `MediaStream`s are stopped the instant a code is found, the view is cancelled, or the tab is hidden — the camera/recording indicator never lingers.
@@ -87,7 +89,7 @@ Details worth knowing:
 
 ## Bank XML files (pain.001)
 
-Slovenian e-banking portals and accounting packages (Minimax, Vasco, eDavki…) export a payment order as an **ISO 20022 pain.001** XML file — a SEPA credit-transfer batch. Instead of paying it from a Slovenian bank, drop that file here (**Bank XML file**, or drag it onto the page) and every transaction in it becomes a scannable SEPA QR.
+Slovenian e-banking portals and accounting packages (Minimax, Vasco, eDavki…) export a payment order as an **ISO 20022 pain.001** XML file — a SEPA credit-transfer batch. Instead of paying it from a Slovenian bank, drop that file here (**Bank XML**, or drag it onto the page) and every transaction in it becomes a scannable SEPA QR.
 
 - One row per `<CdtTrfTxInf>`, showing recipient, reference and amount, with the batch total in the header.
 - Tap a row for the usual editable detail view + QR, then step through with **‹ ›**. Edits survive navigation and flow back into the list.
@@ -200,19 +202,21 @@ camera / photo / screen / paste                    bank XML file (drop or pick)
 | `vendor/jsQR.js` | QR **decoding** (vendored) |
 | `vendor/zxing.min.js` | PDF417 **decoding** for Croatian slips (vendored) |
 | `vendor/qrcode-generator.js` | QR **generation** (vendored) |
+| `vendor/pdf.min.mjs`, `vendor/pdf.worker.min.mjs` | PDF **rendering** (vendored, loaded only when a PDF is opened) |
 | `manifest.webmanifest` | PWA / Add-to-Home-Screen |
 | `og.png` | 1200×630 social share image |
 | `og-template.html` | Source for `og.png` (rendered via headless Chrome) |
 
 ### Third-party libraries (vendored, pinned)
 
-All three barcode libraries are checked into `vendor/` (no runtime CDN, no npm install needed) and pinned to specific published releases:
+All libraries are checked into `vendor/` (no runtime CDN, no npm install needed) and pinned to specific published releases:
 
 | Library | Version | Published | License | Modified |
 |---|---|---|---|---|
 | [jsQR](https://github.com/cozmo/jsQR) | 1.4.0 | 2021-04-24 | Apache-2.0 | no — upstream, byte-identical |
 | [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) | 1.4.4 | 2019-09-18 | MIT | **yes** — see below |
 | [@zxing/library](https://github.com/zxing-js/library) | 0.23.0 | 2026-04-29 | MIT | no — upstream `umd/index.min.js`, byte-identical |
+| [pdfjs-dist](https://github.com/mozilla/pdf.js) | 4.10.38 | 2025-01-01 | Apache-2.0 | no — upstream `legacy/build/*.min.mjs`, byte-identical |
 
 `vendor/zxing.min.js` is the published UMD build, copied verbatim:
 
@@ -225,6 +229,14 @@ shasum -a 256 vendor/zxing.min.js
 ```
 
 It's the whole ZXing library (354 KB, ~106 KB gzipped) rather than a tree-shaken PDF417-only bundle — that keeps the repo build-step-free and the vendored file byte-verifiable against npm, which matters more here than the ~150 KB a bundler would save. Only `PDF417Reader`, `RGBLuminanceSource`, `HybridBinarizer` and `BinaryBitmap` are used; `test.js` asserts those exist so a truncated or wrong-build copy fails the suite instead of silently failing to scan.
+
+pdf.js is copied from `legacy/build/` (the build for older browsers) of `pdfjs-dist@4.10.38`. That release is chosen over 5.x/6.x because its scanned-image decoders are built in; newer ones fetch separate WebAssembly files, which the CSP blocks.
+
+```bash
+shasum -a 256 vendor/pdf*.mjs
+# 44ec6f011027ee77791386b66c14876a5fc29e20bf0433c07c6726fff7212b72  vendor/pdf.min.mjs
+# bd88805178a26c729db8c0107a5b630cb900ec070f4d8c7529a3e45530afd41d  vendor/pdf.worker.min.mjs
+```
 
 #### Local patch: ECI support
 
@@ -252,14 +264,14 @@ To refresh `og.png` after editing `og-template.html`:
 
 ### Offline (PWA)
 
-`sw.js` caches the app for offline use. It's **network-first for the HTML shell** (so an online visit always gets the latest version — no stale-cache surprises) and cache-first only for the versioned assets (`app.js?v=…` etc.). Assets are cache-busted with a `?v=` query, so shipping an update is just a version bump. Combined with `manifest.webmanifest`, the app is installable via **Add to Home Screen**.
+`sw.js` caches the app for offline use. It's **network-first for the HTML shell** (so an online visit always gets the latest version — no stale-cache surprises) and cache-first only for the versioned assets (`app.js?v=…` etc.). Assets are cache-busted with a `?v=` query, so shipping an update is just a version bump. pdf.js is not pre-cached; it works offline after the first PDF you open. Combined with `manifest.webmanifest`, the app is installable via **Add to Home Screen**.
 
 > Note: this is plain typed-by-hand JavaScript, not TypeScript — deliberately, given the size and zero-build, static-hosting goals.
 
 ## Tests
 
 ```bash
-node test.js      # 220 assertions across four pure modules:
+node test.js      # 221 assertions across four pure modules:
                   #  convert.js — UPN parsing, amounts, references, EPC mapping, byte cap
                   #  hub3.js    — HRVHUB30 layout against a real A1 Hrvatska payload,
                   #               model/poziv-na-broj joining, CRLF records, HRK refusal

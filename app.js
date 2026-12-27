@@ -1,4 +1,5 @@
 /* app.js — UI glue for the UPN / HUB-3 → SEPA (EPC) QR converter.
+   pdf.js is loaded on demand, for PDF bills.
    Depends on globals: jsQR, ZXing (PDF417), qrcode (qrcode-generator),
    UPN2EPC (convert.js), SEPAXML (xml.js), UPNQR (upn.js), HUB3 (hub3.js). */
 (function () {
@@ -39,10 +40,10 @@
   var lastBarScan = 0;       // separate, slower throttle for the PDF417 pass
   var parsed = null;         // payment currently shown (parsed UPN, or an XML payment)
   var purposeCode = '';      // carried through from the UPN/XML, not user-edited
-  var payments = [];         // payments read from an XML file (empty = single-QR mode)
+  var payments = [];         // payments read from an XML or multi-bill PDF file (empty = single-QR mode)
   var currentIndex = -1;     // index into `payments` while viewing one of them
-  var xmlDoc = null;         // parsed XML document behind `payments` (header, warnings)
-  var xmlFileName = '';      // name of the loaded XML file, for the list header
+  var xmlDoc = null;         // document behind `payments` — parsed XML, or a PDF's bills (header, warnings)
+  var xmlFileName = '';      // name of the loaded file, for the list header
   var qrFormat = 'epc';      // 'epc' (foreign SEPA apps) | 'upn' (Slovenian apps)
   var lastUpn = null;        // last built UPN record, for the clipped-field notice
   var upnRefMoved = '';      // reference the UPN form couldn't carry in its sklic field
@@ -326,13 +327,17 @@
   }
 
   // ---- decoding entry points ----------------------------------------------
+  function parsePaymentText(text) {
+    return H.looksLikeHub3(text) ? H.parseHub3(text) : A.parseUpnQr(text);
+  }
+
   // One decoded string, two possible standards: a Slovenian UPN QR ("UPNQR…")
   // or a Croatian HUB-3 slip ("HRVHUB30…"). Both parse into the same payment
   // shape, so everything downstream is shared.
   function handleDecodedText(text) {
     var payment;
     try {
-      payment = H.looksLikeHub3(text) ? H.parseHub3(text) : A.parseUpnQr(text);
+      payment = parsePaymentText(text);
     } catch (e) {
       if (e && (e.code === 'NOT_UPN' || e.code === 'NOT_HUB3')) {
         showInputError('That code isn\'t a payment code. Scan the QR on a Slovenian UPN bill ' +
@@ -386,6 +391,11 @@
       showInputError(e && e.message ? e.message : 'Could not read that XML file.');
       return;
     }
+    showPayments(doc, fileName);
+  }
+
+  // Show a batch of payments — from an XML file, or a PDF holding several bills.
+  function showPayments(doc, fileName) {
     payments = doc.payments;
     xmlDoc = doc;
     xmlFileName = fileName || '';
@@ -692,21 +702,36 @@
   var decodeToken = 0;
   function decodeImageFile(img, done) {
     var iw = img.naturalWidth, ih = img.naturalHeight;
+    var attempts = straightAttempts(iw, ih).concat(tiltAttempts(iw, ih));
+    runAttempts(img, iw, ih, attempts, ++decodeToken, done);
+  }
+
+  // PDF417 gets a tighter ceiling: ZXing needs a second, full-size Int32Array
+  // copy of every pixel, so a 12MP photo would cost ~100 MB at 4000px.
+  function barTopFor(iw, ih) { return Math.min(Math.max(iw, ih), 2400); }
+
+  function straightAttempts(iw, ih) {
     var maxSide = Math.max(iw, ih);
     // 4000px is the ceiling — beyond it one frame costs more memory than a phone
     // browser will reliably give us, and the extra detail buys nothing.
     var qrSizes = maxSide > 2000 ? [2000, Math.min(maxSide, 4000)] : [maxSide];
-    // PDF417 gets a tighter ceiling: ZXing needs a second, full-size Int32Array
-    // copy of every pixel, so a 12MP photo would cost ~100 MB at 4000px.
-    var barTop = Math.min(maxSide, 2400);
+    var barTop = barTopFor(iw, ih);
     var barSizes = barTop > 2000 ? [2000, barTop] : [barTop];
 
     var attempts = [];
     qrSizes.forEach(function (s) { attempts.push({ size: s, angle: 0, qr: true }); });
     barSizes.forEach(function (s) { attempts.push({ size: s, angle: 0, qr: false }); });
-    [-6, 6, -12, 12].forEach(function (a) { attempts.push({ size: barTop, angle: a, qr: false }); });
+    return attempts;
+  }
 
-    var mine = ++decodeToken;
+  function tiltAttempts(iw, ih) {
+    return [-6, 6, -12, 12].map(function (a) {
+      return { size: barTopFor(iw, ih), angle: a, qr: false };
+    });
+  }
+
+  // `mine` is the decodeToken this job owns; once it moves on, the job goes quiet.
+  function runAttempts(img, iw, ih, attempts, mine, done) {
     var other = ''; // a code we found but can't pay from — better than "nothing found"
     var i = 0;
 
@@ -720,6 +745,111 @@
       if (text && !other) other = text;
       setTimeout(step, 0);
     })();
+  }
+
+  // ---- PDF bills -----------------------------------------------------------
+  // Each page is drawn to a canvas and goes through the same QR → PDF417
+  // attempts as a photo. pdf.js is ~1.8 MB, so it's only loaded on first use.
+  //
+  // It deliberately runs on this thread rather than in its usual worker: a
+  // worker doesn't inherit the page's <meta> CSP, so `connect-src 'none'` would
+  // no longer cover the code that reads the bill. Importing the worker module
+  // here sets globalThis.pdfjsWorker, which pdf.js then uses in-page.
+  var PDF_MAX_PAGES = 50;
+  var PDF_PAGE_PX = 2400; // longest side of a rendered page, ~205 dpi on A4
+  var pdfLib = null;
+
+  function loadPdfLib() {
+    if (!pdfLib) {
+      pdfLib = import('./vendor/pdf.worker.min.mjs')
+        .then(function () { return import('./vendor/pdf.min.mjs'); });
+      pdfLib.catch(function () { pdfLib = null; }); // let the next try reload it
+    }
+    return pdfLib;
+  }
+
+  function isPdfFile(file) {
+    return /\.pdf$/i.test(file.name || '') || /pdf/i.test(file.type || '');
+  }
+
+  function renderPdfPage(doc, n) {
+    return doc.getPage(n).then(function (page) {
+      var base = page.getViewport({ scale: 1 });
+      var vp = page.getViewport({ scale: PDF_PAGE_PX / Math.max(base.width, base.height) });
+      var c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(vp.width));
+      c.height = Math.max(1, Math.round(vp.height));
+      // 'print' because the default intent paces itself with
+      // requestAnimationFrame, which stalls when the tab is in the background.
+      return page.render({ canvasContext: c.getContext('2d'), viewport: vp, intent: 'print' })
+        .promise.then(function () { page.cleanup(); return c; });
+    });
+  }
+
+  function handlePdfFile(file) {
+    if (!file) return;
+    clearInputError();
+    var mine = ++decodeToken;
+    var live = function () { return mine === decodeToken; };
+    var task = null;
+    setScreenStatus('Opening the PDF…');
+
+    Promise.all([loadPdfLib(), file.arrayBuffer()]).then(function (r) {
+      task = r[0].getDocument({ data: new Uint8Array(r[1]), isEvalSupported: false });
+      return task.promise;
+    }).then(function (doc) {
+      var pages = Math.min(doc.numPages, PDF_MAX_PAGES);
+      var texts = [];  // distinct payment codes, in page order
+      var other = '';  // a code that isn't a payment
+
+      function scanPages(n, attemptsFor) {
+        if (!live() || n > pages) return Promise.resolve();
+        setScreenStatus(pages > 1 ? 'Reading page ' + n + ' of ' + pages + '…' : 'Reading the code…');
+        return renderPdfPage(doc, n).then(function (c) {
+          return new Promise(function (resolve) {
+            if (!live()) { resolve(''); return; }
+            runAttempts(c, c.width, c.height, attemptsFor(c.width, c.height), mine, resolve);
+          });
+        }).then(function (text) {
+          if (looksLikePayment(text)) { if (texts.indexOf(text) === -1) texts.push(text); }
+          else if (text && !other) other = text;
+          return scanPages(n + 1, attemptsFor);
+        });
+      }
+
+      return scanPages(1, straightAttempts).then(function () {
+        // Only a crooked scan needs the slow tilt pass.
+        if (!texts.length && !other) return scanPages(1, tiltAttempts);
+      }).then(function () {
+        if (!live()) return;
+        setScreenStatus('');
+        showPdfPayments(texts, other, file.name, doc.numPages);
+      });
+    }).catch(function (e) {
+      if (!live()) return;
+      setScreenStatus('');
+      showInputError(e && e.name === 'PasswordException'
+        ? 'That PDF is password-protected. Open it, take a screenshot of the code and use that instead.'
+        : 'Could not read that PDF. Take a screenshot of the code and use that instead.');
+    }).then(function () { if (task) task.destroy(); });
+  }
+
+  function showPdfPayments(texts, other, fileName, numPages) {
+    var skipped = numPages > PDF_MAX_PAGES
+      ? 'Only the first ' + PDF_MAX_PAGES + ' of ' + numPages + ' pages were checked.' : '';
+    if (!texts.length) {
+      if (other) handleDecodedText(other); // explains that it isn't a payment code
+      else showInputError(('No payment code found in that PDF. It needs the QR of a Slovenian ' +
+        'UPN bill or the wide barcode of a Croatian HUB-3A slip. ' + skipped).trim());
+      return;
+    }
+    if (texts.length === 1 && !skipped) { handleDecodedText(texts[0]); return; }
+    // Several bills in one PDF: same list view as a bank XML file.
+    showPayments({
+      payments: texts.map(parsePaymentText),
+      header: {},
+      warnings: skipped ? [skipped] : []
+    }, fileName);
   }
 
   function handleFile(file) {
@@ -928,7 +1058,17 @@
   el('xml-input').addEventListener('change', function (e) {
     if (e.target.files && e.target.files[0]) {
       stopCamera(); stopScreenCapture();
+      decodeToken++; // abandon any in-flight image/PDF decode
       handleXmlFile(e.target.files[0]);
+    }
+    e.target.value = '';
+  });
+
+  el('btn-pdf').addEventListener('click', function () { el('pdf-input').click(); });
+  el('pdf-input').addEventListener('change', function (e) {
+    if (e.target.files && e.target.files[0]) {
+      stopCamera(); stopScreenCapture();
+      handlePdfFile(e.target.files[0]);
     }
     e.target.value = '';
   });
@@ -954,12 +1094,13 @@
     var t = el('paste-text').value;
     if (!t.trim()) return;
     stopCamera(); stopScreenCapture();
+    decodeToken++; // abandon any in-flight image/PDF decode
     // The same box takes either a decoded UPN QR payload or a whole pain.001 file.
     if (X.looksLikeXml(t)) handleXmlText(t, '');
     else handleDecodedText(t);
   });
 
-  // Paste a QR screenshot from the clipboard anywhere.
+  // Paste a QR screenshot (or a copied PDF file) from the clipboard anywhere.
   document.addEventListener('paste', function (e) {
     if (!e.clipboardData) return;
     var items = e.clipboardData.items || [];
@@ -967,6 +1108,10 @@
       if (items[i].type && items[i].type.indexOf('image') === 0) {
         var file = items[i].getAsFile();
         if (file) { e.preventDefault(); stopCamera(); stopScreenCapture(); handleFile(file); return; }
+      }
+      if (items[i].type === 'application/pdf') {
+        var pdf = items[i].getAsFile();
+        if (pdf) { e.preventDefault(); stopCamera(); stopScreenCapture(); handlePdfFile(pdf); return; }
       }
     }
   });
@@ -988,7 +1133,9 @@
     if (!file) return;
     e.preventDefault();
     stopCamera(); stopScreenCapture();
+    decodeToken++; // abandon any in-flight image/PDF decode
     if (isXmlFile(file)) handleXmlFile(file);
+    else if (isPdfFile(file)) handlePdfFile(file);
     else handleFile(file);
   });
 

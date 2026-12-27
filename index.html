@@ -40,7 +40,7 @@
   <meta name="apple-mobile-web-app-title" content="UPN→SEPA" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%236d5efc'/%3E%3Cg fill='white'%3E%3Crect x='24' y='24' width='16' height='16' rx='3'/%3E%3Crect x='60' y='24' width='16' height='16' rx='3'/%3E%3Crect x='24' y='60' width='16' height='16' rx='3'/%3E%3Crect x='58' y='58' width='8' height='8'/%3E%3Crect x='70' y='58' width='6' height='6'/%3E%3Crect x='58' y='70' width='6' height='6'/%3E%3Crect x='68' y='68' width='8' height='8'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="styles.css?v=12" />
+  <link rel="stylesheet" href="styles.css?v=13" />
 </head>
 <body>
   <div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
@@ -78,12 +78,19 @@
           </button>
         </div>
         <p class="cap-note hidden" id="screen-note">🖥️ &ldquo;Capture screen&rdquo; works on desktop only.</p>
-        <button class="btn btn-glass" id="btn-xml">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 13l2 2-2 2M15 13l-2 2 2 2"/></svg>
-          Bank XML file
-        </button>
-        <p class="cap-note">SEPA payment order (pain.001) &rarr; one QR per payment.</p>
+        <div class="opt-row">
+          <button class="btn btn-glass" id="btn-pdf">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+            PDF bill
+          </button>
+          <button class="btn btn-glass" id="btn-xml">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 13l2 2-2 2M15 13l-2 2 2 2"/></svg>
+            Bank XML
+          </button>
+        </div>
+        <p class="cap-note">PDF: a bill with a payment code on it. XML: a SEPA payment order (pain.001). Several payments &rarr; one QR each.</p>
         <input type="file" id="file-input" accept="image/*" class="hidden" />
+        <input type="file" id="pdf-input" accept=".pdf,application/pdf" class="hidden" />
         <input type="file" id="xml-input" accept=".xml,text/xml,application/xml" class="hidden" />
         <p class="paste-hint" id="paste-hint">Tip: copy a screenshot of the code and paste it with <kbd>⌘V</kbd>.</p>
       </div>
@@ -221,7 +228,8 @@
       <p><strong>N26</strong> scans this natively. <strong>Wise</strong>, <strong>bunq</strong> &amp; most EU apps too. <strong>Revolut</strong> support depends on app version/region.</p>
       <p>🇸🇮 Reads the <strong>QR</strong> on a Slovenian UPN bill (položnica). 🇭🇷 Reads the wide <strong>HUB-3A barcode</strong> on a Croatian slip (uplatnica) — that one is PDF417, not a QR, which is why other converters miss it.</p>
       <p>🇸🇮 Switch the QR to <strong>UPN · Slovenija</strong> to pay from <strong>NLB Klik</strong>, <strong>mBills</strong>, <strong>SKB</strong> or any Slovenian bank app — same payment, the format they scan.</p>
-      <p>📄 <strong>Bank XML file</strong> takes a SEPA payment order (pain.001) and makes one QR per payment — the file is read on your device only.</p>
+      <p>🧾 <strong>PDF bill</strong> finds the payment code on any page of the PDF. Several bills in one file give you a list.</p>
+      <p>📄 <strong>Bank XML</strong> takes a SEPA payment order (pain.001) and makes one QR per payment — the file is read on your device only.</p>
       <p>🖥️ <strong>Capture screen</strong> is desktop-only (browsers can't record a phone's screen). On a phone, use the camera or screenshot → <strong>Photo / screenshot</strong>.</p>
       <p>Always check the recipient, IBAN &amp; amount in your bank app before you confirm.</p>
     </footer>
@@ -234,10 +242,10 @@
        PDF417Reader is used; see README for the exact vendored build. -->
   <script src="vendor/zxing.min.js"></script>
   <script src="vendor/qrcode-generator.js"></script>
-  <script src="convert.js?v=12"></script>
-  <script src="hub3.js?v=12"></script>
-  <script src="xml.js?v=12"></script>
-  <script src="upn.js?v=12"></script>
-  <script src="app.js?v=12"></script>
+  <script src="convert.js?v=13"></script>
+  <script src="hub3.js?v=13"></script>
+  <script src="xml.js?v=13"></script>
+  <script src="upn.js?v=13"></script>
+  <script src="app.js?v=13"></script>
 </body>
 </html>
