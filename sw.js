@@ -12,12 +12,14 @@
  * Bump VERSION on each release to roll the cache; old caches are pruned on activate.
  * skipWaiting + clients.claim make a new worker take over immediately.
  */
-var VERSION = 'v12';
+var VERSION = 'v13';
 var CACHE = 'upn-sepa-' + VERSION;
+// vendor/pdf*.mjs is left out on purpose: 1.8 MB that only PDF users need. The
+// fetch handler caches it on first use, so it works offline from then on.
 var CORE = [
   './', './index.html',
-  './styles.css?v=12', './convert.js?v=12', './hub3.js?v=12', './xml.js?v=12',
-  './upn.js?v=12', './app.js?v=12',
+  './styles.css?v=13', './convert.js?v=13', './hub3.js?v=13', './xml.js?v=13',
+  './upn.js?v=13', './app.js?v=13',
   './vendor/jsQR.js', './vendor/zxing.min.js', './vendor/qrcode-generator.js',
   './manifest.webmanifest', './og.png'
 ];

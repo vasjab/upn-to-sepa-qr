@@ -509,6 +509,11 @@ ok(ZXing.DecodeHintType && ZXing.DecodeHintType.TRY_HARDER != null, 'ZXing expos
 ok(ZXing.BarcodeFormat && ZXing.BarcodeFormat.PDF_417 != null, 'ZXing exposes BarcodeFormat.PDF_417');
 ok(typeof new ZXing.PDF417Reader().decode === 'function', 'PDF417Reader instances can decode');
 
+// pdf.js refuses to run when its two halves come from different releases.
+const pdfHalves = ['pdf.min.mjs', 'pdf.worker.min.mjs'].map(f =>
+  require('fs').readFileSync(require('path').join(__dirname, 'vendor', f), 'utf8'));
+ok(pdfHalves.every(src => src.includes('"4.10.38"')), 'both vendored pdf.js files are 4.10.38');
+
 // --- end-to-end: encode as a real QR and decode it back ---
 // Proves the ECI patch to vendor/qrcode-generator.js emits a conformant symbol.
 const qrcode = require('./vendor/qrcode-generator.js');
